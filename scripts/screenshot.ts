@@ -349,6 +349,31 @@ async function main() {
         const filePath = join(opts.outDir, `${vp}-filters.png`);
         writeFileSync(filePath, Buffer.from(shot.data, "base64"));
         savedFiles.push(filePath);
+
+        // Verify the active filter chip removes the tag filter, then restore it
+        const chipCleared = await evaluateJs<boolean>(
+          cdp,
+          `(() => {
+            const chip = document.querySelector(".active-filter-chip[data-filter-kind='tag']");
+            if (!chip) return false;
+            chip.click();
+            const badge = document.getElementById("visible-count-badge");
+            return Boolean(badge && badge.textContent.startsWith("12 of 12"));
+          })()`
+        );
+        if (!chipCleared) {
+          throw new Error("Active filter chip did not clear the tag filter");
+        }
+        await evaluateJs(
+          cdp,
+          `(() => {
+            const pill = Array.from(document.querySelectorAll("#tag-cloud .tag-pill")).find(
+              (el) => el.dataset.tag === "ambient"
+            );
+            if (pill) pill.click();
+          })()`
+        );
+        await Bun.sleep(100);
       }
 
       if (opts.scenarios.includes("crate")) {

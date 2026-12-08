@@ -110,7 +110,7 @@ const seedBanner = document.getElementById("seed-banner") as HTMLElement;
 const statusMessage = document.getElementById("status-message") as HTMLDivElement;
 const filterSection = document.getElementById("filter-section") as HTMLElement;
 const toggleFiltersBtn = document.getElementById("toggle-filters-btn") as HTMLButtonElement;
-const activeFiltersSummary = document.getElementById("active-filters-summary") as HTMLSpanElement;
+const activeFiltersSummary = document.getElementById("active-filters-summary") as HTMLDivElement;
 const filterCollapsibleBody = document.getElementById("filter-collapsible-body") as HTMLDivElement;
 
 const tableSearchInput = document.getElementById("table-search-input") as HTMLInputElement;
@@ -606,23 +606,40 @@ function applyFiltersAndRender() {
     minSharedBuyers > 1;
   clearFiltersBtn.classList.toggle("hidden", !hasActiveFilter);
 
-  const summaryParts: string[] = [];
-  if (selectedTags.size > 0) {
-    summaryParts.push(`Tags: ${Array.from(selectedTags).join(", ")}`);
-  }
-  if (minTracksFilter !== null || maxTracksFilter !== null) {
-    summaryParts.push(`Tracks: ${minTracksFilter ?? 1}–${maxTracksFilter ?? "∞"}`);
-  }
-  if (minSharedBuyers > 1) {
-    summaryParts.push(`${minSharedBuyers}+ buyers`);
-  }
-  if (searchQueryText.trim()) {
-    summaryParts.push(`"${searchQueryText.trim()}"`);
-  }
-  activeFiltersSummary.textContent = summaryParts.join(" • ");
+  renderActiveFilterChips();
 
   renderTagCloud();
   renderTableRows();
+}
+
+function activeFilterChipHtml(kind: string, value: string, label: string): string {
+  return `<button type="button" class="active-filter-chip" data-filter-kind="${kind}" data-filter-value="${escapeHtml(value)}" title="Remove this filter" aria-label="Remove filter: ${escapeHtml(label)}">
+    <span>${label}</span>
+    <span class="chip-x" aria-hidden="true">✕</span>
+  </button>`;
+}
+
+function renderActiveFilterChips() {
+  const chips: string[] = [];
+
+  for (const tag of selectedTags) {
+    chips.push(activeFilterChipHtml("tag", tag, escapeHtml(tag)));
+  }
+
+  if (minTracksFilter !== null || maxTracksFilter !== null) {
+    chips.push(activeFilterChipHtml("tracks", "", `Tracks: ${minTracksFilter ?? 1}–${maxTracksFilter ?? "∞"}`));
+  }
+
+  if (minSharedBuyers > 1) {
+    chips.push(activeFilterChipHtml("shared", "", `${minSharedBuyers}+ buyers`));
+  }
+
+  const query = searchQueryText.trim();
+  if (query) {
+    chips.push(activeFilterChipHtml("search", "", `"${escapeHtml(query)}"`));
+  }
+
+  activeFiltersSummary.innerHTML = chips.join("");
 }
 
 function renderTagCloud() {
@@ -963,6 +980,36 @@ clearFiltersBtn.addEventListener("click", () => {
   trackPresetButtons.querySelectorAll(".chip-btn").forEach((b) => {
     b.classList.toggle("active", (b as HTMLElement).dataset.preset === "all");
   });
+  applyFiltersAndRender();
+});
+
+activeFiltersSummary.addEventListener("click", (e) => {
+  const chip = (e.target as HTMLElement).closest("[data-filter-kind]") as HTMLElement | null;
+  if (!chip) return;
+
+  const kind = chip.dataset.filterKind;
+  const value = chip.dataset.filterValue || "";
+
+  if (kind === "tag") {
+    selectedTags.delete(value);
+  } else if (kind === "tracks") {
+    minTracksFilter = null;
+    maxTracksFilter = null;
+    minTracksInput.value = "";
+    maxTracksInput.value = "";
+    trackPresetButtons.querySelectorAll(".chip-btn").forEach((b) => {
+      b.classList.toggle("active", (b as HTMLElement).dataset.preset === "all");
+    });
+  } else if (kind === "shared") {
+    minSharedBuyers = 1;
+    minSharedSelect.value = "1";
+  } else if (kind === "search") {
+    searchQueryText = "";
+    tableSearchInput.value = "";
+  } else {
+    return;
+  }
+
   applyFiltersAndRender();
 });
 
