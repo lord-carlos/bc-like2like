@@ -14,18 +14,129 @@ import type {
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-function getHeaders(extra?: Record<string, string>): Record<string, string> {
+const MAX_REDIRECTS = 3;
+const MAX_CONCURRENT_OUTBOUND = Math.max(
+  1,
+  Number(process.env.MAX_CONCURRENT_OUTBOUND) || 24
+);
+
+/** Errors that are safe to show to the end user. */
+export class UserError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UserError";
+  }
+}
+
+function isBandcampHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "bandcamp.com" || host.endsWith(".bandcamp.com");
+}
+
+/**
+ * Validates a user-supplied URL and constrains it to Bandcamp over http(s).
+ * This blocks SSRF against localhost, private networks, and file:/data: schemes.
+ */
+function validateBandcampUrl(input: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(input.trim());
+  } catch {
+    throw new UserError("Please enter a valid Bandcamp track or album URL.");
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new UserError("Only Bandcamp track or album URLs are supported.");
+  }
+  if (!isBandcampHost(parsed.hostname)) {
+    throw new UserError("Please enter a valid Bandcamp track or album URL (bandcamp.com).");
+  }
+  if (parsed.port && parsed.port !== "80" && parsed.port !== "443") {
+    throw new UserError("Please enter a valid Bandcamp track or album URL.");
+  }
+  return parsed;
+}
+
+function getHeaders(hostname: string, extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = {
     "User-Agent": USER_AGENT,
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
     ...extra,
   };
+  // Never forward the Bandcamp identity cookie to non-Bandcamp hosts.
   const identity = process.env.BANDCAMP_IDENTITY?.trim();
-  if (identity) {
+  if (identity && isBandcampHost(hostname)) {
     headers["Cookie"] = identity.startsWith("identity=") ? identity : `identity=${identity}`;
   }
   return headers;
+}
+
+// Global cap on concurrent outbound requests so a single caller cannot exhaust
+// sockets or turn the app into a high-volume proxy.
+let activeOutbound = 0;
+const outboundQueue: Array<() => void> = [];
+
+async function withOutboundSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeOutbound >= MAX_CONCURRENT_OUTBOUND) {
+    await new Promise<void>((resolve) => outboundQueue.push(resolve));
+  }
+  activeOutbound++;
+  try {
+    return await task();
+  } finally {
+    activeOutbound--;
+    outboundQueue.shift()?.();
+  }
+}
+
+interface SafeFetchOptions {
+  method?: string;
+  body?: string;
+  headers?: Record<string, string>;
+}
+
+/**
+ * Fetches a Bandcamp URL, following redirects manually and re-validating each
+ * hop so a public Bandcamp URL cannot bounce the request into an internal host.
+ */
+async function fetchBandcamp(url: URL, opts: SafeFetchOptions = {}): Promise<Response> {
+  let current = validateBandcampUrl(url.toString());
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await withOutboundSlot(() =>
+      fetch(current.toString(), {
+        method: opts.method,
+        body: opts.body,
+        headers: getHeaders(current.hostname, opts.headers),
+        redirect: "manual",
+      })
+    );
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) return res;
+
+      let next: URL;
+      try {
+        next = new URL(location, current);
+      } catch {
+        throw new UserError("Bandcamp returned an invalid redirect.");
+      }
+      if (
+        (next.protocol !== "http:" && next.protocol !== "https:") ||
+        !isBandcampHost(next.hostname)
+      ) {
+        throw new UserError("Bandcamp redirected to an unexpected location.");
+      }
+      current = next;
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new UserError("Too many redirects while contacting Bandcamp.");
 }
 
 function decodeHtmlEntities(str: string): string {
@@ -62,20 +173,12 @@ interface ParsedReleasePage {
 }
 
 export async function parseBandcampReleasePage(inputUrl: string): Promise<ParsedReleasePage> {
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(inputUrl.trim());
-  } catch {
-    throw new Error("Please enter a valid Bandcamp track or album URL.");
-  }
+  const parsedUrl = validateBandcampUrl(inputUrl);
 
-  const res = await fetch(parsedUrl.toString(), {
-    headers: getHeaders(),
-    redirect: "follow",
-  });
+  const res = await fetchBandcamp(parsedUrl);
 
   if (!res.ok) {
-    throw new Error(`Failed to fetch Bandcamp page (HTTP ${res.status}).`);
+    throw new UserError(`Failed to fetch Bandcamp page (HTTP ${res.status}).`);
   }
 
   const html = await res.text();
@@ -119,7 +222,7 @@ export async function parseBandcampReleasePage(inputUrl: string): Promise<Parsed
   }
 
   if (!itemType || !itemId) {
-    throw new Error("Could not detect a Bandcamp track or album on that URL.");
+    throw new UserError("Could not detect a Bandcamp track or album on that URL.");
   }
 
   // 2. Title & Artist
@@ -215,12 +318,12 @@ async function fetchReleaseCollectors(
   tralbumId: number,
   count = 500
 ): Promise<RawCollector[]> {
-  const endpoint = `https://${originHost}/api/tralbumcollectors/2/thumbs`;
-  const res = await fetch(endpoint, {
+  const endpoint = new URL(`https://${originHost}/api/tralbumcollectors/2/thumbs`);
+  const res = await fetchBandcamp(endpoint, {
     method: "POST",
-    headers: getHeaders({
+    headers: {
       "Content-Type": "application/json",
-    }),
+    },
     body: JSON.stringify({
       tralbum_type: tralbumType,
       tralbum_id: tralbumId,
@@ -234,12 +337,12 @@ async function fetchReleaseCollectors(
 }
 
 async function fetchFanCollection(fanId: number, count: number): Promise<any> {
-  const endpoint = "https://bandcamp.com/api/fancollection/1/collection_items";
-  const res = await fetch(endpoint, {
+  const endpoint = new URL("https://bandcamp.com/api/fancollection/1/collection_items");
+  const res = await fetchBandcamp(endpoint, {
     method: "POST",
-    headers: getHeaders({
+    headers: {
       "Content-Type": "application/json",
-    }),
+    },
     body: JSON.stringify({
       fan_id: fanId,
       older_than_token: "2145916799::t",
@@ -281,15 +384,22 @@ function sampleArrayRandomly<T>(arr: T[], maxItems: number): T[] {
   return copy.slice(0, maxItems);
 }
 
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
 export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreResponse> {
-  const rawUrl = req.url?.trim();
+  const rawUrl = typeof req.url === "string" ? req.url.trim() : "";
   if (!rawUrl) {
-    throw new Error("Please provide a Bandcamp track or album URL.");
+    throw new UserError("Please provide a Bandcamp track or album URL.");
   }
 
-  let activeUrl = rawUrl;
+  const seedUrl = validateBandcampUrl(rawUrl);
+  let activeUrl = seedUrl.toString();
   let releasePage = await parseBandcampReleasePage(activeUrl);
-  const host = new URL(activeUrl).host;
+  const host = seedUrl.host;
 
   let collectors = await fetchReleaseCollectors(
     host,
@@ -300,11 +410,12 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
   let usedAlbumFallback = false;
 
   // If a track has 0 supporters and belongs to an album, automatically try the parent album
-  if (collectors.length === 0 && releasePage.tralbumType === "t" && releasePage.albumUrl) {
+  const parentAlbumUrl = releasePage.albumUrl;
+  if (collectors.length === 0 && releasePage.tralbumType === "t" && parentAlbumUrl) {
     try {
-      const albumPage = await parseBandcampReleasePage(releasePage.albumUrl);
+      const albumPage = await parseBandcampReleasePage(parentAlbumUrl);
       const albumCollectors = await fetchReleaseCollectors(
-        new URL(releasePage.albumUrl).host,
+        new URL(parentAlbumUrl).host,
         albumPage.tralbumType,
         albumPage.tralbumId,
         500
@@ -312,7 +423,7 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
       if (albumCollectors.length > 0) {
         releasePage = albumPage;
         collectors = albumCollectors;
-        activeUrl = releasePage.albumUrl;
+        activeUrl = parentAlbumUrl;
         usedAlbumFallback = true;
       }
     } catch {
@@ -339,9 +450,9 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
     };
   }
 
-  const desiredFanCount = Math.max(1, Math.min(120, req.fanCount || 30));
-  const freshnessCount = Math.max(5, Math.min(250, req.freshnessCount || 30));
-  const supporterMode = req.supporterMode || "recent";
+  const desiredFanCount = clampInt(req.fanCount, 30, 1, 120);
+  const freshnessCount = clampInt(req.freshnessCount, 30, 5, 250);
+  const supporterMode = req.supporterMode === "random" ? "random" : "recent";
 
   const selectedFans =
     supporterMode === "recent"
@@ -472,7 +583,7 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
   }
 
   // Cap results at requested maxResults (default 80)
-  const maxResults = Math.max(10, Math.min(300, req.maxResults || 80));
+  const maxResults = clampInt(req.maxResults, 80, 10, 300);
   releases = releases.slice(0, maxResults);
 
   const seed: SeedInfo = {
@@ -495,30 +606,51 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
   };
 }
 
+const RELEASE_KEY_PATTERN = /^[at]\d+$/;
+
 export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<DetailsResponse> {
   const items = Array.isArray(req.items) ? req.items.slice(0, 20) : [];
-  const details: Record<string, ReleaseDetails> = {};
+  const details: Record<string, ReleaseDetails> = Object.create(null);
 
   await mapWithConcurrency(items, 5, async (item) => {
-    const cached = detailsCache.get(item.key);
+    if (!item || typeof item !== "object") return;
+
+    // Never trust a client-supplied cache key: require the canonical "a<id>"/"t<id>"
+    // shape and only ever write to the cache under the key derived from the page.
+    const requestedKey = typeof item.key === "string" && RELEASE_KEY_PATTERN.test(item.key)
+      ? item.key
+      : null;
+    if (!requestedKey) return;
+
+    const cached = detailsCache.get(requestedKey);
     if (cached) {
-      details[item.key] = cached;
+      details[requestedKey] = cached;
+      return;
+    }
+
+    if (typeof item.itemUrl !== "string" || !item.itemUrl.trim()) {
+      details[requestedKey] = { key: requestedKey, tags: [], tracks: [] };
       return;
     }
 
     try {
       const parsed = await parseBandcampReleasePage(item.itemUrl);
+      const derivedKey = `${parsed.tralbumType}${parsed.tralbumId}`;
       const entry: ReleaseDetails = {
-        key: item.key,
+        key: derivedKey,
         tags: parsed.tags,
         tracks: parsed.tracks,
         numStreamableTracks: parsed.tracks.length > 0 ? parsed.tracks.length : undefined,
       };
-      cacheReleaseDetails(item.key, entry);
-      details[item.key] = entry;
+      cacheReleaseDetails(derivedKey, entry);
+
+      // Only answer for the key that actually matches the fetched release, so a
+      // crafted key/itemUrl pair cannot poison another release's cached details.
+      details[requestedKey] =
+        derivedKey === requestedKey ? entry : { key: requestedKey, tags: [], tracks: [] };
     } catch {
-      details[item.key] = {
-        key: item.key,
+      details[requestedKey] = {
+        key: requestedKey,
         tags: [],
         tracks: [],
       };
@@ -532,13 +664,11 @@ export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<Det
 }
 
 export async function searchBandcampReleases(query: string): Promise<SearchResultItem[]> {
-  const q = query.trim();
+  const q = typeof query === "string" ? query.trim().slice(0, 100) : "";
   if (!q) return [];
 
-  const searchUrl = `https://bandcamp.com/search?q=${encodeURIComponent(q)}`;
-  const res = await fetch(searchUrl, {
-    headers: getHeaders(),
-  });
+  const searchUrl = new URL(`https://bandcamp.com/search?q=${encodeURIComponent(q)}`);
+  const res = await fetchBandcamp(searchUrl);
   if (!res.ok) return [];
 
   const html = await res.text();

@@ -2,6 +2,13 @@ services:
   bc-like2like:
     build: .
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.bc-like2like.rule=Host(`${TRAEFIK_HOST}`)"
@@ -9,7 +16,7 @@ services:
       - "traefik.http.routers.bc-like2like.tls.certresolver=${TRAEFIK_CERTRESOLVER}"
       - "traefik.http.routers.bc-like2like.tls.domains[0].main=${TRAEFIK_BASEDOMAIN}"
       - "traefik.http.routers.bc-like2like.tls.domains[0].sans=*.${TRAEFIK_BASEDOMAIN}"
-      - "traefik.http.services.bc-like2like.loadbalancer.server.port=80"
+      - "traefik.http.services.bc-like2like.loadbalancer.server.port=8080"
     networks:
       - traefik-net
 

@@ -60,4 +60,4 @@ Then open **http://localhost:3000** and paste a Bandcamp track or album URL.
    docker compose up -d --build
    ```
 
-The container listens on port `80` and joins the external `traefik-net` network.
+The container runs as an unprivileged user, listens on port `8080`, and joins the external `traefik-net` network.

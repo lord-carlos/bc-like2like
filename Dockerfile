@@ -8,9 +8,16 @@ RUN bun install --production
 COPY src ./src
 COPY public ./public
 
-ENV NODE_ENV=production
-ENV PORT=80
+# Run as an unprivileged user instead of root.
+RUN addgroup -S app && adduser -S app -G app \
+  && chown -R app:app /app
 
-EXPOSE 80
+ENV NODE_ENV=production
+ENV PORT=8080
+ENV HOME=/tmp
+
+USER app
+
+EXPOSE 8080
 
 CMD ["bun", "run", "src/server.ts"]

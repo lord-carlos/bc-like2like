@@ -3,6 +3,7 @@ import {
   exploreBandcamp,
   fetchBatchReleaseDetails,
   searchBandcampReleases,
+  UserError,
 } from "./bandcamp";
 import {
   buildMockDetailsResponse,
@@ -13,15 +14,10 @@ import {
 import type { DetailsRequest, ExploreRequest } from "./types";
 
 const cliMockFlag = process.argv.includes("--mock");
-const cliDevFlag = process.argv.includes("--dev");
 const envMockFlag =
   process.env.MOCK_MODE === "true" ||
   process.env.MOCK_MODE === "1" ||
   cliMockFlag;
-
-// Test/mock controls are only exposed for development or mock runs.
-// `bun run start` and release builds leave this disabled.
-const devToolsEnabled = cliDevFlag || envMockFlag;
 
 const portArgIdx = process.argv.indexOf("--port");
 const cliPort =
@@ -31,6 +27,10 @@ const cliPort =
 
 const PORT = cliPort || Number(process.env.PORT || 3000);
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
+const MAX_BODY_BYTES = 1_000_000;
+
+// --- Frontend bundle cache (avoid rebuilding on every request in production) ---
+let cachedFrontendJs: Promise<string> | null = null;
 
 async function buildFrontendJs(): Promise<string> {
   const result = await Bun.build({
@@ -47,174 +47,332 @@ async function buildFrontendJs(): Promise<string> {
   return await result.outputs[0].text();
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+function getFrontendJs(): Promise<string> {
+  if (process.env.NODE_ENV !== "production") {
+    return buildFrontendJs();
+  }
+  if (!cachedFrontendJs) {
+    cachedFrontendJs = buildFrontendJs().catch((err) => {
+      cachedFrontendJs = null;
+      throw err;
+    });
+  }
+  return cachedFrontendJs;
+}
+
+// --- Basic in-memory rate limiting ---
+const RATE_WINDOW_MS = 60_000;
+const MAX_TRACKED_CLIENTS = 10_000;
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+const rateBuckets = new Map<string, RateBucket>();
+
+interface RequestServer {
+  requestIP(req: Request): { address: string } | null;
+}
+
+function getClientIp(req: Request, server: RequestServer): string {
+  // Behind Traefik the real client is the last hop appended to X-Forwarded-For.
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const parts = forwarded.split(",").map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return server.requestIP(req)?.address || "unknown";
+}
+
+function isRateLimited(
+  req: Request,
+  server: RequestServer,
+  route: string,
+  limit: number
+): { limited: boolean; retryAfter: number } {
+  const now = Date.now();
+  const key = `${route}:${getClientIp(req, server)}`;
+  let bucket = rateBuckets.get(key);
+
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + RATE_WINDOW_MS };
+    rateBuckets.set(key, bucket);
+
+    if (rateBuckets.size > MAX_TRACKED_CLIENTS) {
+      for (const [trackedKey, tracked] of rateBuckets) {
+        if (tracked.resetAt <= now) rateBuckets.delete(trackedKey);
+      }
+    }
+  }
+
+  bucket.count++;
+  if (bucket.count > limit) {
+    return { limited: true, retryAfter: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
+  }
+  return { limited: false, retryAfter: 0 };
+}
+
+// --- Security headers ---
+const CSP = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+  "img-src 'self' data: https:",
+  "media-src 'self' blob: data: https:",
+  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self'",
+  "connect-src 'self'",
+].join("; ");
+
+function secure(res: Response): Response {
+  res.headers.set("Content-Security-Policy", CSP);
+  res.headers.set("X-Content-Type-Options", "nosniff");
+  res.headers.set("X-Frame-Options", "DENY");
+  res.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  return res;
+}
+
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      ...extraHeaders,
     },
   });
 }
 
+function publicErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof UserError) return err.message;
+  console.error(err);
+  return fallback;
+}
+
+function clampNumberParam(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+async function handleRequest(req: Request, server: RequestServer): Promise<Response> {
+  const url = new URL(req.url);
+  const pathname = url.pathname;
+
+  // 1. Server status / config endpoint
+  if (pathname === "/api/config" && req.method === "GET") {
+    return jsonResponse({
+      defaultMockMode: envMockFlag,
+    });
+  }
+
+  // 2. Main Explore endpoint
+  if (pathname === "/api/explore" && req.method === "POST") {
+    const limit = isRateLimited(req, server, "explore", 10);
+    if (limit.limited) {
+      return jsonResponse(
+        { error: "Too many explore requests. Please wait a minute and try again." },
+        429,
+        { "Retry-After": String(limit.retryAfter) }
+      );
+    }
+
+    try {
+      const body = (await req.json()) as ExploreRequest;
+      const useMock = Boolean(envMockFlag || body.mock || url.searchParams.get("mock") === "1");
+
+      if (useMock) {
+        // Small 250ms simulated delay so loading spinner can be seen in UI testing
+        await new Promise((r) => setTimeout(r, 250));
+        return jsonResponse(buildMockExploreResponse(body));
+      }
+
+      const result = await exploreBandcamp(body);
+      return jsonResponse(result);
+    } catch (err) {
+      return jsonResponse(
+        { error: publicErrorMessage(err, "Failed to explore Bandcamp link.") },
+        err instanceof UserError ? 400 : 502
+      );
+    }
+  }
+
+  // 3. Progressive Details (Tags & Full Album Tracklists) endpoint
+  if (pathname === "/api/details" && req.method === "POST") {
+    const limit = isRateLimited(req, server, "details", 120);
+    if (limit.limited) {
+      return jsonResponse(
+        { error: "Too many detail requests. Please wait a minute and try again." },
+        429,
+        { "Retry-After": String(limit.retryAfter) }
+      );
+    }
+
+    try {
+      const body = (await req.json()) as DetailsRequest;
+      const useMock = Boolean(envMockFlag || body.mock || url.searchParams.get("mock") === "1");
+
+      if (useMock) {
+        await new Promise((r) => setTimeout(r, 180));
+        return jsonResponse(buildMockDetailsResponse(body));
+      }
+
+      const result = await fetchBatchReleaseDetails(body);
+      return jsonResponse(result);
+    } catch (err) {
+      return jsonResponse(
+        { error: publicErrorMessage(err, "Failed to fetch release details.") },
+        err instanceof UserError ? 400 : 502
+      );
+    }
+  }
+
+  // 4. Bandcamp Search helper endpoint
+  if (pathname === "/api/search" && req.method === "GET") {
+    const limit = isRateLimited(req, server, "search", 60);
+    if (limit.limited) {
+      return jsonResponse(
+        { results: [], error: "Too many search requests. Please slow down." },
+        429,
+        { "Retry-After": String(limit.retryAfter) }
+      );
+    }
+
+    try {
+      const q = (url.searchParams.get("q") || "").slice(0, 100);
+      const useMock = Boolean(envMockFlag || url.searchParams.get("mock") === "1");
+
+      if (useMock) {
+        return jsonResponse({ results: buildMockSearchResults(q), mockMode: true });
+      }
+
+      const results = await searchBandcampReleases(q);
+      return jsonResponse({ results, mockMode: false });
+    } catch (err) {
+      publicErrorMessage(err, "Failed to search Bandcamp.");
+      return jsonResponse({ results: [], mockMode: false }, 200);
+    }
+  }
+
+  // 5. Offline Mock WAV Audio generator (supports Range requests for instant +30s/-15s seeking)
+  if (pathname === "/api/mock-audio" && req.method === "GET") {
+    const limit = isRateLimited(req, server, "mock-audio", 300);
+    if (limit.limited) {
+      return jsonResponse(
+        { error: "Too many audio requests. Please wait a moment." },
+        429,
+        { "Retry-After": String(limit.retryAfter) }
+      );
+    }
+
+    const dur = clampNumberParam(url.searchParams.get("dur"), 45, 10, 120);
+    const freq = clampNumberParam(url.searchParams.get("freq"), 130.81, 20, 2000);
+    const tempo = clampNumberParam(url.searchParams.get("tempo"), 120, 40, 240);
+    const wavBytes = generateMockWavAudio(dur, freq, tempo);
+    const total = wavBytes.byteLength;
+
+    const rangeHeader = req.headers.get("range");
+    if (rangeHeader) {
+      const match = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+      if (match) {
+        const start = parseInt(match[1], 10);
+        const end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
+        if (start < total && start <= end) {
+          const chunk = wavBytes.subarray(start, end + 1);
+          return new Response(chunk, {
+            status: 206,
+            headers: {
+              "Content-Type": "audio/wav",
+              "Content-Length": String(chunk.byteLength),
+              "Content-Range": `bytes ${start}-${end}/${total}`,
+              "Accept-Ranges": "bytes",
+              "Cache-Control": "public, max-age=3600",
+            },
+          });
+        }
+      }
+    }
+
+    return new Response(wavBytes, {
+      status: 200,
+      headers: {
+        "Content-Type": "audio/wav",
+        "Content-Length": String(total),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+  }
+
+  // 6. Frontend Static Assets
+  if (pathname === "/app.js") {
+    const limit = isRateLimited(req, server, "app-js", 120);
+    if (limit.limited) {
+      return new Response("Too Many Requests", {
+        status: 429,
+        headers: { "Retry-After": String(limit.retryAfter) },
+      });
+    }
+
+    const js = await getFrontendJs();
+    return new Response(js, {
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-cache",
+      },
+    });
+  }
+
+  if (pathname === "/styles.css") {
+    const file = Bun.file(join(PUBLIC_DIR, "styles.css"));
+    return new Response(file, {
+      headers: {
+        "Content-Type": "text/css; charset=utf-8",
+        "Cache-Control": "no-cache",
+      },
+    });
+  }
+
+  if (pathname === "/" || pathname === "/index.html") {
+    const file = Bun.file(join(PUBLIC_DIR, "index.html"));
+    return new Response(file, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache",
+      },
+    });
+  }
+
+  return new Response("Not Found", { status: 404 });
+}
+
 const server = Bun.serve({
   port: PORT,
-  async fetch(req) {
-    const url = new URL(req.url);
-    const pathname = url.pathname;
-
-    // 1. Server status / config endpoint
-    if (pathname === "/api/config" && req.method === "GET") {
-      return jsonResponse({
-        defaultMockMode: envMockFlag,
-        devTools: devToolsEnabled,
-      });
+  maxRequestBodySize: MAX_BODY_BYTES,
+  async fetch(req, srv) {
+    try {
+      return secure(await handleRequest(req, srv));
+    } catch (err) {
+      console.error("Unhandled request error:", err);
+      return secure(
+        new Response("Internal Server Error", {
+          status: 500,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        })
+      );
     }
-
-    // 2. Main Explore endpoint
-    if (pathname === "/api/explore" && req.method === "POST") {
-      try {
-        const body = (await req.json()) as ExploreRequest;
-        const useMock = Boolean(
-          envMockFlag ||
-            (devToolsEnabled &&
-              (body.mock || url.searchParams.get("mock") === "1"))
-        );
-
-        if (useMock) {
-          // Small 250ms simulated delay so loading spinner can be seen in UI testing
-          await new Promise((r) => setTimeout(r, 250));
-          return jsonResponse(buildMockExploreResponse(body));
-        }
-
-        const result = await exploreBandcamp(body);
-        return jsonResponse(result);
-      } catch (err: any) {
-        return jsonResponse(
-          { error: err?.message || "Failed to explore Bandcamp link." },
-          400
-        );
-      }
-    }
-
-    // 3. Progressive Details (Tags & Full Album Tracklists) endpoint
-    if (pathname === "/api/details" && req.method === "POST") {
-      try {
-        const body = (await req.json()) as DetailsRequest;
-        const useMock = Boolean(
-          envMockFlag ||
-            (devToolsEnabled &&
-              (body.mock || url.searchParams.get("mock") === "1"))
-        );
-
-        if (useMock) {
-          await new Promise((r) => setTimeout(r, 180));
-          return jsonResponse(buildMockDetailsResponse(body));
-        }
-
-        const result = await fetchBatchReleaseDetails(body);
-        return jsonResponse(result);
-      } catch (err: any) {
-        return jsonResponse(
-          { error: err?.message || "Failed to fetch release details." },
-          400
-        );
-      }
-    }
-
-    // 4. Bandcamp Search helper endpoint
-    if (pathname === "/api/search" && req.method === "GET") {
-      try {
-        const q = url.searchParams.get("q") || "";
-        const useMock = Boolean(
-          envMockFlag ||
-            (devToolsEnabled && url.searchParams.get("mock") === "1")
-        );
-
-        if (useMock) {
-          return jsonResponse({ results: buildMockSearchResults(q), mockMode: true });
-        }
-
-        const results = await searchBandcampReleases(q);
-        return jsonResponse({ results, mockMode: false });
-      } catch (err: any) {
-        return jsonResponse({ results: [], error: err?.message }, 200);
-      }
-    }
-
-    // 5. Offline Mock WAV Audio generator (supports Range requests for instant +30s/-15s seeking)
-    if (pathname === "/api/mock-audio" && req.method === "GET") {
-      const dur = Number(url.searchParams.get("dur") || 45);
-      const freq = Number(url.searchParams.get("freq") || 130.81);
-      const tempo = Number(url.searchParams.get("tempo") || 120);
-      const wavBytes = generateMockWavAudio(dur, freq, tempo);
-      const total = wavBytes.byteLength;
-
-      const rangeHeader = req.headers.get("range");
-      if (rangeHeader) {
-        const match = rangeHeader.match(/bytes=(\d+)-(\d*)/);
-        if (match) {
-          const start = parseInt(match[1], 10);
-          const end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
-          if (start < total && start <= end) {
-            const chunk = wavBytes.subarray(start, end + 1);
-            return new Response(chunk, {
-              status: 206,
-              headers: {
-                "Content-Type": "audio/wav",
-                "Content-Length": String(chunk.byteLength),
-                "Content-Range": `bytes ${start}-${end}/${total}`,
-                "Accept-Ranges": "bytes",
-                "Cache-Control": "public, max-age=3600",
-              },
-            });
-          }
-        }
-      }
-
-      return new Response(wavBytes, {
-        status: 200,
-        headers: {
-          "Content-Type": "audio/wav",
-          "Content-Length": String(total),
-          "Accept-Ranges": "bytes",
-          "Cache-Control": "public, max-age=3600",
-        },
-      });
-    }
-
-    // 6. Frontend Static Assets
-    if (pathname === "/app.js") {
-      const js = await buildFrontendJs();
-      return new Response(js, {
-        headers: {
-          "Content-Type": "application/javascript; charset=utf-8",
-          "Cache-Control": "no-cache",
-        },
-      });
-    }
-
-    if (pathname === "/styles.css") {
-      const file = Bun.file(join(PUBLIC_DIR, "styles.css"));
-      return new Response(file, {
-        headers: {
-          "Content-Type": "text/css; charset=utf-8",
-          "Cache-Control": "no-cache",
-        },
-      });
-    }
-
-    if (pathname === "/" || pathname === "/index.html") {
-      const file = Bun.file(join(PUBLIC_DIR, "index.html"));
-      return new Response(file, {
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-cache",
-        },
-      });
-    }
-
-    return new Response("Not Found", { status: 404 });
   },
 });
 

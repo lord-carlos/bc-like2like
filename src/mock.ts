@@ -413,8 +413,10 @@ export function buildMockExploreResponse(req: ExploreRequest): ExploreResponse {
 }
 
 export function buildMockDetailsResponse(req: DetailsRequest): DetailsResponse {
-  const details: Record<string, ReleaseDetails> = {};
-  for (const item of req.items) {
+  const details: Record<string, ReleaseDetails> = Object.create(null);
+  const items = Array.isArray(req.items) ? req.items.slice(0, 20) : [];
+  for (const item of items) {
+    if (!item || typeof item.key !== "string" || !/^[at]\d+$/.test(item.key)) continue;
     const entry = MOCK_CATALOG.find((c) => c.key === item.key);
     if (entry) {
       const tracks: TrackItem[] = entry.tracks.map((t, tIdx) => {

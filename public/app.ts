@@ -42,8 +42,12 @@ function loadCrateFromStorage() {
     const arr = JSON.parse(raw) as MarkedItem[];
     if (Array.isArray(arr)) {
       for (const item of arr) {
-        if (item?.key && item?.itemUrl) {
-          markedCrate.set(item.key, item);
+        if (item?.key && safeLinkUrl(item.itemUrl) !== "#") {
+          markedCrate.set(item.key, {
+            ...item,
+            itemUrl: safeLinkUrl(item.itemUrl),
+            artUrl: safeImageUrl(item.artUrl),
+          });
         }
       }
     }
@@ -162,7 +166,46 @@ function escapeHtml(str: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/`/g, "&#96;");
+}
+
+/** Only allow http(s) links; everything else (javascript:, data:, ...) becomes "#". */
+function safeLinkUrl(raw: string | null | undefined): string {
+  if (!raw) return "#";
+  try {
+    const url = new URL(raw, window.location.href);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "#";
+  } catch {
+    return "#";
+  }
+}
+
+/** Allow http(s) images plus the inline data:image artwork used in mock mode. */
+function safeImageUrl(raw: string | null | undefined): string {
+  if (!raw) return "";
+  if (raw.startsWith("data:image/")) return raw;
+  try {
+    const url = new URL(raw, window.location.href);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Allow same-origin/HTTP(S) audio, blobs, and data:audio streams. */
+function safeMediaUrl(raw: string | null | undefined): string {
+  if (!raw) return "";
+  try {
+    const url = new URL(raw, window.location.href);
+    if (url.protocol === "http:" || url.protocol === "https:" || url.protocol === "blob:") {
+      return url.href;
+    }
+    return url.protocol === "data:" && raw.startsWith("data:audio/") ? raw : "";
+  } catch {
+    return "";
+  }
 }
 
 function getActiveTrackForRelease(rel: DiscoveredRelease): TrackItem | null {
@@ -337,7 +380,7 @@ function renderSearchDropdown(items: SearchResultItem[]) {
     .map(
       (item, idx) => `
       <div class="search-result-item" data-idx="${idx}">
-        <img src="${escapeHtml(item.artUrl || "")}" alt="" />
+        <img src="${escapeHtml(safeImageUrl(item.artUrl))}" alt="" />
         <div class="search-result-meta">
           <div class="search-result-title">${escapeHtml(item.title)}</div>
           <div class="search-result-sub">${escapeHtml(item.artist)} • ${escapeHtml(item.info)}</div>
@@ -353,8 +396,9 @@ function renderSearchDropdown(items: SearchResultItem[]) {
     el.addEventListener("click", () => {
       const idx = Number((el as HTMLElement).dataset.idx);
       const chosen = items[idx];
-      if (chosen) {
-        urlInput.value = chosen.url;
+      const chosenUrl = chosen ? safeLinkUrl(chosen.url) : "#";
+      if (chosen && chosenUrl !== "#") {
+        urlInput.value = chosenUrl;
         searchDropdown.classList.add("hidden");
         runExplore();
       }
@@ -459,10 +503,10 @@ function renderSeedBanner(data: ExploreResponse) {
   seedBanner.classList.remove("hidden");
   seedBanner.innerHTML = `
     <div class="seed-info-left">
-      ${s.artUrl ? `<img class="seed-art" src="${escapeHtml(s.artUrl)}" alt="" />` : ""}
+      ${s.artUrl ? `<img class="seed-art" src="${escapeHtml(safeImageUrl(s.artUrl))}" alt="" />` : ""}
       <div>
         <div>
-          Seed: <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer" style="color: var(--accent); font-weight: 600; text-decoration: none;">
+          Seed: <a href="${escapeHtml(safeLinkUrl(s.url))}" target="_blank" rel="noopener noreferrer" style="color: var(--accent); font-weight: 600; text-decoration: none;">
             ${escapeHtml(s.title)}
           </a> by <strong>${escapeHtml(s.artist)}</strong>
           ${s.usedAlbumFallback ? `<span class="type-badge" title="Track had 0 supporters so we used its parent album">Album Fallback</span>` : ""}
@@ -753,7 +797,7 @@ function renderTableRows() {
           </button>
         </td>
         <td class="col-art">
-          <img class="row-art" src="${escapeHtml(rel.thumbUrl || rel.artUrl)}" alt="" loading="lazy" />
+          <img class="row-art" src="${escapeHtml(safeImageUrl(rel.thumbUrl || rel.artUrl))}" alt="" loading="lazy" />
         </td>
         <td class="col-title">
           <div class="release-title-line">
@@ -790,7 +834,7 @@ function renderTableRows() {
           <div class="row-tags">${tagsHtml}</div>
         </td>
         <td class="col-link">
-          <a href="${escapeHtml(rel.itemUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs" onclick="event.stopPropagation()">
+          <a href="${escapeHtml(safeLinkUrl(rel.itemUrl))}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">
             BC ↗
           </a>
         </td>
@@ -832,6 +876,9 @@ function renderTableRows() {
 // --- Table Event Delegation ---
 resultsTbody.addEventListener("click", (e) => {
   const target = e.target as HTMLElement;
+
+  // Links inside rows should open normally instead of triggering row playback.
+  if (target.closest("a")) return;
 
   // 0. Mark / Star button clicked inside row
   const markBtn = target.closest("[data-mark-key]") as HTMLElement | null;
@@ -1031,8 +1078,8 @@ function toggleMarkReleaseByKey(key: string) {
         key: rel.key,
         title: rel.title,
         artist: rel.artist,
-        itemUrl: rel.itemUrl,
-        artUrl: rel.thumbUrl || rel.artUrl,
+        itemUrl: safeLinkUrl(rel.itemUrl),
+        artUrl: safeImageUrl(rel.thumbUrl || rel.artUrl),
       });
     }
   }
@@ -1071,12 +1118,12 @@ function renderCrateList() {
     .map(
       (item) => `
       <div class="crate-item">
-        <img src="${escapeHtml(item.artUrl)}" alt="" />
+        <img src="${escapeHtml(safeImageUrl(item.artUrl))}" alt="" />
         <div class="crate-item-info">
           <div class="crate-item-title">${escapeHtml(item.title)}</div>
           <div class="crate-item-artist">${escapeHtml(item.artist)}</div>
         </div>
-        <a href="${escapeHtml(item.itemUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">Open ↗</a>
+        <a href="${escapeHtml(safeLinkUrl(item.itemUrl))}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">Open ↗</a>
         <button type="button" class="btn btn-ghost btn-xs" data-remove-crate="${escapeHtml(item.key)}">✕</button>
       </div>
     `
@@ -1097,7 +1144,8 @@ function playReleaseByKey(key: string, forceReload = false) {
   if (!rel) return;
 
   const track = getActiveTrackForRelease(rel);
-  if (!track || !track.streamUrl) return;
+  const streamUrl = track ? safeMediaUrl(track.streamUrl) : "";
+  if (!track || !streamUrl) return;
 
   // Automatically fold out the "X tracks" drawer when playing an album with multiple tracks
   if (rel.numStreamableTracks > 1 || rel.tracks.length > 1) {
@@ -1115,21 +1163,21 @@ function playReleaseByKey(key: string, forceReload = false) {
   playingReleaseKey = rel.key;
   playingTrackId = track.id;
 
-  audioEl.src = track.streamUrl;
+  audioEl.src = streamUrl;
   audioEl.currentTime = 0;
   audioEl.play().catch((err) => {
     console.warn("Playback failed:", err);
   });
 
   // Update sticky player bar UI
-  playerArt.src = rel.artUrl || rel.thumbUrl;
+  playerArt.src = safeImageUrl(rel.artUrl || rel.thumbUrl);
   playerTrackTitle.textContent = track.title;
   playerArtistRelease.textContent = `${rel.artist} — ${rel.title}`;
   playerTotalTime.textContent = formatDuration(track.duration);
   playerCurrentTime.textContent = "0:00";
   playerSeekSlider.value = "0";
 
-  playerBcLink.href = rel.itemUrl;
+  playerBcLink.href = safeLinkUrl(rel.itemUrl);
   playerBcLink.classList.remove("disabled");
 
   updateCrateUI();
@@ -1319,8 +1367,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "o" || e.key === "O") {
     if (playingReleaseKey) {
       const rel = allReleases.find((r) => r.key === playingReleaseKey);
-      if (rel?.itemUrl) {
-        window.open(rel.itemUrl, "_blank", "noopener,noreferrer");
+      const openUrl = rel ? safeLinkUrl(rel.itemUrl) : "#";
+      if (openUrl !== "#") {
+        window.open(openUrl, "_blank", "noopener,noreferrer");
       }
     }
   } else if (e.key === "/") {
@@ -1358,13 +1407,17 @@ crateModal.addEventListener("click", (e) => {
 crateOpenAllBtn.addEventListener("click", () => {
   const items = Array.from(markedCrate.values());
   for (const item of items) {
-    window.open(item.itemUrl, "_blank", "noopener,noreferrer");
+    const openUrl = safeLinkUrl(item.itemUrl);
+    if (openUrl !== "#") {
+      window.open(openUrl, "_blank", "noopener,noreferrer");
+    }
   }
 });
 
 crateCopyBtn.addEventListener("click", async () => {
   const urls = Array.from(markedCrate.values())
-    .map((item) => item.itemUrl)
+    .map((item) => safeLinkUrl(item.itemUrl))
+    .filter((url) => url !== "#")
     .join("\n");
   if (!urls) return;
   try {
