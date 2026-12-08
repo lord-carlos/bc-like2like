@@ -24,6 +24,7 @@ bun-debug.log*
 # Test / coverage output
 coverage/
 .nyc_output/
+screenshots/
 
 # Bun
 .bun/
