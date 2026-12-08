@@ -77,6 +77,7 @@ let detailsLoadGeneration = 0;
 
 // --- DOM Elements ---
 const mockCheckbox = document.getElementById("mock-mode-checkbox") as HTMLInputElement;
+const mockToggle = document.getElementById("mock-mode-toggle") as HTMLElement;
 const loadMockDemoBtn = document.getElementById("load-mock-demo-btn") as HTMLButtonElement;
 const openCrateBtn = document.getElementById("open-crate-btn") as HTMLButtonElement;
 const crateCountSpan = document.getElementById("crate-count") as HTMLSpanElement;
@@ -256,14 +257,19 @@ async function initApp() {
   const urlParams = new URLSearchParams(window.location.search);
   const urlMockParam = urlParams.get("mock") === "1" || urlParams.get("mock") === "true";
 
+  let showDevTools = false;
   try {
     const res = await fetch("/api/config");
     const cfg = await res.json();
-    isMockMode = Boolean(cfg.defaultMockMode || urlMockParam);
+    showDevTools = Boolean(cfg.devTools);
+    isMockMode = Boolean(cfg.defaultMockMode || (showDevTools && urlMockParam));
   } catch {
-    isMockMode = urlMockParam;
+    // Fail safe: behave like a release build if the config can't be loaded.
+    isMockMode = false;
   }
 
+  mockToggle.classList.toggle("hidden", !showDevTools);
+  loadMockDemoBtn.classList.toggle("hidden", !showDevTools);
   mockCheckbox.checked = isMockMode;
   document.documentElement.dataset.appReady = "true";
 

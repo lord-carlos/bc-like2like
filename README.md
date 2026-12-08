@@ -41,6 +41,7 @@ Then open **http://localhost:3000** and paste a Bandcamp track or album URL.
 - **Mock mode** never calls Bandcamp and is ideal for testing the UI.
 - **Live mode** fetches real supporters and their collections from Bandcamp.
 - Run `bun run dev:mock` for watch mode with the offline dataset.
+- The **Test / Mock Mode** toggle and **Load Test Data** button only appear when started with `bun run dev` or `bun run mock`; they are hidden in `bun run start` and release builds.
 - Set `PORT` to override the default port (`3000`).
 
 ## Docker Compose

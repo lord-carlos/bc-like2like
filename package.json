@@ -5,9 +5,9 @@
   "description": "Discover Bandcamp tracks and albums bought by the same supporters",
   "scripts": {
     "start": "bun run src/server.ts",
-    "dev": "bun --watch run src/server.ts",
+    "dev": "bun --watch run src/server.ts --dev",
     "mock": "bun run src/server.ts --mock",
-    "dev:mock": "bun --watch run src/server.ts --mock",
+    "dev:mock": "bun --watch run src/server.ts --dev --mock",
     "screenshot": "bun run scripts/screenshot.ts"
   },
   "dependencies": {},

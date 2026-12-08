@@ -20,12 +20,12 @@
         </div>
 
         <div class="header-actions">
-          <label class="mock-toggle" title="When enabled, all backend calls are 100% mocked offline with synthesized audio — zero requests to Bandcamp.">
+          <label id="mock-mode-toggle" class="mock-toggle hidden" title="When enabled, all backend calls are 100% mocked offline with synthesized audio — zero requests to Bandcamp.">
             <input type="checkbox" id="mock-mode-checkbox" />
             <span class="mock-toggle-pill"></span>
             <span class="mock-toggle-label">Test / Mock Mode</span>
           </label>
-          <button type="button" id="load-mock-demo-btn" class="btn btn-ghost btn-sm" title="Immediately load offline mock results to test the UI, filters, and audio shortcuts">
+          <button type="button" id="load-mock-demo-btn" class="btn btn-ghost btn-sm hidden" title="Immediately load offline mock results to test the UI, filters, and audio shortcuts">
             Load Test Data
           </button>
           <button type="button" id="open-crate-btn" class="btn btn-ghost btn-sm" title="View marked releases (Press P while listening to mark)">

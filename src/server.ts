@@ -13,10 +13,15 @@ import {
 import type { DetailsRequest, ExploreRequest } from "./types";
 
 const cliMockFlag = process.argv.includes("--mock");
+const cliDevFlag = process.argv.includes("--dev");
 const envMockFlag =
   process.env.MOCK_MODE === "true" ||
   process.env.MOCK_MODE === "1" ||
   cliMockFlag;
+
+// Test/mock controls are only exposed for development or mock runs.
+// `bun run start` and release builds leave this disabled.
+const devToolsEnabled = cliDevFlag || envMockFlag;
 
 const portArgIdx = process.argv.indexOf("--port");
 const cliPort =
@@ -62,6 +67,7 @@ const server = Bun.serve({
     if (pathname === "/api/config" && req.method === "GET") {
       return jsonResponse({
         defaultMockMode: envMockFlag,
+        devTools: devToolsEnabled,
       });
     }
 
@@ -69,7 +75,11 @@ const server = Bun.serve({
     if (pathname === "/api/explore" && req.method === "POST") {
       try {
         const body = (await req.json()) as ExploreRequest;
-        const useMock = Boolean(envMockFlag || body.mock || url.searchParams.get("mock") === "1");
+        const useMock = Boolean(
+          envMockFlag ||
+            (devToolsEnabled &&
+              (body.mock || url.searchParams.get("mock") === "1"))
+        );
 
         if (useMock) {
           // Small 250ms simulated delay so loading spinner can be seen in UI testing
@@ -91,7 +101,11 @@ const server = Bun.serve({
     if (pathname === "/api/details" && req.method === "POST") {
       try {
         const body = (await req.json()) as DetailsRequest;
-        const useMock = Boolean(envMockFlag || body.mock || url.searchParams.get("mock") === "1");
+        const useMock = Boolean(
+          envMockFlag ||
+            (devToolsEnabled &&
+              (body.mock || url.searchParams.get("mock") === "1"))
+        );
 
         if (useMock) {
           await new Promise((r) => setTimeout(r, 180));
@@ -112,7 +126,10 @@ const server = Bun.serve({
     if (pathname === "/api/search" && req.method === "GET") {
       try {
         const q = url.searchParams.get("q") || "";
-        const useMock = Boolean(envMockFlag || url.searchParams.get("mock") === "1");
+        const useMock = Boolean(
+          envMockFlag ||
+            (devToolsEnabled && url.searchParams.get("mock") === "1")
+        );
 
         if (useMock) {
           return jsonResponse({ results: buildMockSearchResults(q), mockMode: true });
