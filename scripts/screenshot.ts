@@ -29,6 +29,8 @@ interface CliOptions {
   scenarios: string[];
   port: number;
   url?: string;
+  seed?: string;
+  theme: "dark" | "light";
 }
 
 function parseArgs(): CliOptions {
@@ -43,6 +45,8 @@ function parseArgs(): CliOptions {
   let scenarios: string[] = ["default", "filters", "crate", "results"];
   let port = 3456;
   let url: string | undefined;
+  let seed: string | undefined;
+  let theme: "dark" | "light" = "dark";
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -62,10 +66,15 @@ function parseArgs(): CliOptions {
       port = Number(args[++i]) || 3456;
     } else if (arg === "--url" && args[i + 1]) {
       url = args[++i];
+    } else if (arg === "--seed" && args[i + 1]) {
+      seed = args[++i];
+    } else if (arg === "--theme" && args[i + 1]) {
+      const val = args[++i];
+      theme = val === "light" ? "light" : "dark";
     }
   }
 
-  return { outDir, viewports, scenarios, port, url };
+  return { outDir, viewports, scenarios, port, url, seed, theme };
 }
 
 class CDPClient {
@@ -184,17 +193,89 @@ async function waitForSelector(cdp: CDPClient, selector: string, timeoutMs = 100
   throw new Error(`Timeout waiting for selector: ${selector}`);
 }
 
+async function waitForCondition(
+  cdp: CDPClient,
+  condition: string,
+  timeoutMs: number,
+  label: string
+): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const passed = await evaluateJs<boolean>(cdp, `Boolean(${condition})`);
+    if (passed) return;
+    await Bun.sleep(150);
+  }
+  throw new Error(`Timeout waiting for ${label}`);
+}
+
+async function waitForResults(cdp: CDPClient, timeoutMs: number): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const state = await evaluateJs<{ rows: number; error: string | null }>(
+      cdp,
+      `(() => {
+        const status = document.getElementById("status-message");
+        const error =
+          status && !status.classList.contains("hidden") && status.classList.contains("error")
+            ? (status.textContent || "").trim()
+            : "";
+        return {
+          rows: document.querySelectorAll("#results-tbody .release-row").length,
+          error: error || null,
+        };
+      })()`
+    );
+    if (state.rows > 0) return;
+    if (state.error) throw new Error(`Explore failed: ${state.error}`);
+    await Bun.sleep(150);
+  }
+  throw new Error("Timeout waiting for results rows");
+}
+
+async function captureScreenshot(cdp: CDPClient, outDir: string, name: string): Promise<string> {
+  // Wait for artwork that is currently in the viewport to finish loading
+  // (ignoring lazy images below the fold), but never fail the capture over an image.
+  try {
+    await waitForCondition(
+      cdp,
+      `Array.from(document.images)
+        .filter((img) => {
+          const rect = img.getBoundingClientRect();
+          return rect.bottom > 0 && rect.top < window.innerHeight;
+        })
+        .every((img) => img.complete)`,
+      15000,
+      "visible images to load"
+    );
+  } catch {
+    // continue with whatever is rendered
+  }
+  await Bun.sleep(100);
+
+  const shot = await cdp.send<{ data: string }>("Page.captureScreenshot", {
+    format: "png",
+    captureBeyondViewport: false,
+  });
+  const filePath = join(outDir, `${name}.png`);
+  writeFileSync(filePath, Buffer.from(shot.data, "base64"));
+  return filePath;
+}
+
 async function main() {
   const opts = parseArgs();
   mkdirSync(opts.outDir, { recursive: true });
 
   const browserBin = findBrowserExecutable();
+  const liveMode = Boolean(opts.seed);
   let serverProc: ReturnType<typeof Bun.spawn> | null = null;
-  const targetUrl = opts.url || `http://127.0.0.1:${opts.port}/?mock=1`;
+  const targetUrl = opts.url || `http://127.0.0.1:${opts.port}/${liveMode ? "" : "?mock=1"}`;
 
-  // Start mock server automatically unless a custom external --url was provided
+  // Start the local server automatically unless a custom external --url was provided.
+  // A real seed URL means live mode: no mock flag, so the app talks to Bandcamp.
   if (!opts.url) {
-    serverProc = Bun.spawn(["bun", "run", "src/server.ts", "--mock", "--port", String(opts.port)], {
+    const serverArgs = ["bun", "run", "src/server.ts", "--port", String(opts.port)];
+    if (!liveMode) serverArgs.push("--mock");
+    serverProc = Bun.spawn(serverArgs, {
       cwd: process.cwd(),
       stdout: "ignore",
       stderr: "ignore",
@@ -259,33 +340,58 @@ async function main() {
       // Navigate fresh for this viewport
       await cdp.send("Page.navigate", { url: targetUrl });
 
-      // Wait for mock rows to render and progressive details to finish loading
-      await waitForSelector(cdp, "#results-tbody .release-row");
-      await evaluateJs(
+      // Wait for the app script to finish booting (the live mode form submission must not race it)
+      await waitForCondition(
         cdp,
-        `new Promise((resolve) => {
-          const check = () => {
-            const rows = document.querySelectorAll("#results-tbody .release-row");
-            const badge = document.getElementById("tag-progress-badge");
-            const tagsLoaded = badge && badge.classList.contains("hidden");
-            if (rows.length > 0 && tagsLoaded) {
-              resolve(true);
-            } else {
-              setTimeout(check, 80);
-            }
-          };
-          check();
-        })`
+        `document.readyState === "complete" && document.documentElement.dataset.appReady === "true"`,
+        30000,
+        "the app to finish booting"
+      );
+
+      // In live mode, populate the search box with the real Bandcamp release and submit it.
+      if (opts.seed) {
+        await evaluateJs(
+          cdp,
+          `(() => {
+            const input = document.getElementById("bc-url-input");
+            if (!input) throw new Error("Could not find the Bandcamp URL input");
+            input.value = ${JSON.stringify(opts.seed)};
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+
+            // Keep the live scrape reasonably quick while still showing a rich result set.
+            const maxResults = document.getElementById("max-results-select");
+            if (maxResults) maxResults.value = "40";
+
+            document.getElementById("explore-form").requestSubmit();
+          })()`
+        );
+      }
+
+      // Wait for rows to render, then for progressive tags/tracklists to finish loading
+      await waitForResults(cdp, liveMode ? 300000 : 15000);
+      await waitForCondition(
+        cdp,
+        `(() => {
+          const rows = document.querySelectorAll("#results-tbody .release-row");
+          if (rows.length === 0) return false;
+          const badge = document.getElementById("tag-progress-badge");
+          if (!badge || !badge.classList.contains("hidden")) return false;
+          return !Array.from(document.querySelectorAll("#results-tbody .col-tags .muted-hint"))
+            .some((el) => (el.textContent || "").trim() === "loading...");
+        })()`,
+        liveMode ? 600000 : 30000,
+        "release details to finish loading"
       );
 
       // Seed 2 marked items & expand discovery options + play row 1 so the UI state is rich and matches real usage
       await evaluateJs(
         cdp,
         `(() => {
-          // Ensure dark theme
-          document.documentElement.setAttribute("data-theme", "dark");
+          // Ensure the requested theme
+          document.documentElement.setAttribute("data-theme", ${JSON.stringify(opts.theme)});
+          document.documentElement.style.colorScheme = ${JSON.stringify(opts.theme)};
           const themeBtn = document.getElementById("theme-toggle-btn");
-          if (themeBtn) themeBtn.textContent = "🌙 Dark";
+          if (themeBtn) themeBtn.textContent = ${JSON.stringify(opts.theme === "dark" ? "🌙 Dark" : "☀ Light")};
 
           // Mark first two rows if not already marked
           const markBtns = document.querySelectorAll("[data-mark-key]");
@@ -309,14 +415,7 @@ async function main() {
 
       if (opts.scenarios.includes("default")) {
         await evaluateJs(cdp, `window.scrollTo(0, 0)`);
-        await Bun.sleep(100);
-        const shot = await cdp.send<{ data: string }>("Page.captureScreenshot", {
-          format: "png",
-          captureBeyondViewport: false,
-        });
-        const filePath = join(opts.outDir, `${vp}-default.png`);
-        writeFileSync(filePath, Buffer.from(shot.data, "base64"));
-        savedFiles.push(filePath);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-default`));
       }
 
       if (opts.scenarios.includes("filters")) {
@@ -342,23 +441,16 @@ async function main() {
           })()`
         );
         await Bun.sleep(200);
-        const shot = await cdp.send<{ data: string }>("Page.captureScreenshot", {
-          format: "png",
-          captureBeyondViewport: false,
-        });
-        const filePath = join(opts.outDir, `${vp}-filters.png`);
-        writeFileSync(filePath, Buffer.from(shot.data, "base64"));
-        savedFiles.push(filePath);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-filters`));
 
-        // Verify the active filter chip removes the tag filter, then restore it
+        // Verify the active filter chip removes the tag filter, then restore a tag filter
         const chipCleared = await evaluateJs<boolean>(
           cdp,
           `(() => {
             const chip = document.querySelector(".active-filter-chip[data-filter-kind='tag']");
             if (!chip) return false;
             chip.click();
-            const badge = document.getElementById("visible-count-badge");
-            return Boolean(badge && badge.textContent.startsWith("12 of 12"));
+            return !document.querySelector(".active-filter-chip[data-filter-kind='tag']");
           })()`
         );
         if (!chipCleared) {
@@ -367,9 +459,7 @@ async function main() {
         await evaluateJs(
           cdp,
           `(() => {
-            const pill = Array.from(document.querySelectorAll("#tag-cloud .tag-pill")).find(
-              (el) => el.dataset.tag === "ambient"
-            );
+            const pill = document.querySelector("#tag-cloud .tag-pill");
             if (pill) pill.click();
           })()`
         );
@@ -385,13 +475,7 @@ async function main() {
           })()`
         );
         await Bun.sleep(200);
-        const shot = await cdp.send<{ data: string }>("Page.captureScreenshot", {
-          format: "png",
-          captureBeyondViewport: false,
-        });
-        const filePath = join(opts.outDir, `${vp}-crate.png`);
-        writeFileSync(filePath, Buffer.from(shot.data, "base64"));
-        savedFiles.push(filePath);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-crate`));
 
         // Close modal afterwards
         await evaluateJs(
@@ -427,13 +511,7 @@ async function main() {
           })()`
         );
         await Bun.sleep(200);
-        const shot = await cdp.send<{ data: string }>("Page.captureScreenshot", {
-          format: "png",
-          captureBeyondViewport: false,
-        });
-        const filePath = join(opts.outDir, `${vp}-results.png`);
-        writeFileSync(filePath, Buffer.from(shot.data, "base64"));
-        savedFiles.push(filePath);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-results`));
       }
     }
 

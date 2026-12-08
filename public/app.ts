@@ -265,6 +265,7 @@ async function initApp() {
   }
 
   mockCheckbox.checked = isMockMode;
+  document.documentElement.dataset.appReady = "true";
 
   if (isMockMode) {
     runExplore();

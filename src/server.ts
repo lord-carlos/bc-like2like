@@ -24,7 +24,7 @@ const cliPort =
     ? Number(process.argv[portArgIdx + 1])
     : null;
 
-const PORT = cliPort || Number(process.env.PORT || (cliMockFlag ? 3000 : 80));
+const PORT = cliPort || Number(process.env.PORT || 3000);
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 
 async function buildFrontendJs(): Promise<string> {
