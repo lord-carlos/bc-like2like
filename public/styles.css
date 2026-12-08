@@ -1628,6 +1628,140 @@ kbd {
   .results-table tbody > tr:not(.release-row):not(.album-tracks-drawer-row) {
     display: block;
   }
+
+  /* Filters drawer */
+  .filter-section {
+    padding: 10px 14px;
+  }
+
+  .filter-summary-bar {
+    gap: 8px;
+  }
+
+  .filter-top-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .filter-group {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .filter-group .filter-label {
+    flex: 1 1 100%;
+  }
+
+  .filter-text-input {
+    width: 100%;
+  }
+
+  .track-preset-buttons {
+    display: flex;
+    width: 100%;
+  }
+
+  .track-preset-buttons .chip-btn {
+    flex: 1 1 0;
+    padding: 5px 4px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .track-range-inputs {
+    width: 100%;
+  }
+
+  .track-range-inputs input {
+    flex: 1 1 0;
+    width: auto;
+  }
+
+  .filter-select-sm {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .tag-bar-row {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tag-bar-header {
+    width: 100%;
+  }
+
+  .tag-cloud {
+    width: 100%;
+    max-height: 120px;
+  }
+
+  /* Saved Crate modal */
+  .modal-backdrop {
+    padding: 12px;
+  }
+
+  #crate-modal .modal-card {
+    width: 100%;
+    max-height: calc(100dvh - 24px);
+    padding: 16px;
+    overflow-y: auto;
+  }
+
+  #crate-modal .modal-header {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  #crate-modal .modal-header h2 {
+    flex: 1 1 100%;
+    font-size: 15px;
+  }
+
+  #crate-modal .crate-header-actions {
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 8px;
+  }
+
+  #crate-modal .crate-header-actions .btn {
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+
+  #close-crate-btn {
+    margin-left: auto;
+  }
+
+  .crate-hint {
+    font-size: 11px;
+  }
+
+  .crate-list {
+    max-height: calc(100dvh - 280px);
+  }
+
+  .crate-item {
+    gap: 10px;
+    padding: 8px 10px;
+  }
+
+  .crate-item img {
+    width: 34px;
+    height: 34px;
+  }
+
+  .crate-item-title {
+    font-size: 13px;
+  }
+
+  .crate-item .btn-xs {
+    padding: 3px 7px;
+    font-size: 10px;
+  }
 }
 
 @media (max-width: 480px) {
