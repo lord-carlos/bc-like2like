@@ -1192,3 +1192,193 @@ kbd {
     grid-template-columns: 1fr 1.5fr auto;
   }
 }
+
+/* Mobile layout: tablets and phones */
+@media (max-width: 768px) {
+  :root {
+    --player-height: 132px;
+  }
+
+  body {
+    padding-bottom: calc(var(--player-height) + 16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Header */
+  .top-header {
+    padding: 12px 14px;
+  }
+
+  .brand-row {
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .brand-title {
+    flex: 1 1 100%;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+
+  .brand-title h1 {
+    font-size: 17px;
+    white-space: nowrap;
+  }
+
+  .brand-subtitle {
+    display: none;
+  }
+
+  .header-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .header-actions .btn {
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .mock-toggle {
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding: 4px 8px;
+    font-size: 11px;
+    gap: 6px;
+  }
+
+  #shortcuts-help-btn {
+    display: none;
+  }
+
+  /* URL form */
+  .url-input-group {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .input-wrapper {
+    flex: 1 1 100%;
+  }
+
+  #bc-url-input {
+    font-size: 16px;
+  }
+
+  #toggle-options-btn,
+  #explore-submit-btn {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  /* Discovery options */
+  .discovery-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .option-group {
+    min-width: 0;
+  }
+
+  .option-group select {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* Two-deck player: now playing + quick actions / transport + timeline */
+  .player-bar {
+    height: auto;
+    min-height: var(--player-height);
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "now mark link"
+      "center center center";
+    align-items: center;
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+    gap: 6px 8px;
+  }
+
+  .player-now-playing {
+    grid-area: now;
+    gap: 10px;
+  }
+
+  .player-art {
+    width: 40px;
+    height: 40px;
+  }
+
+  .player-track-title {
+    font-size: 13px;
+  }
+
+  .player-artist-release {
+    font-size: 11px;
+  }
+
+  .player-center {
+    grid-area: center;
+    width: 100%;
+    gap: 4px;
+  }
+
+  .player-controls {
+    gap: 6px;
+  }
+
+  .ctrl-btn {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .ctrl-play {
+    width: 34px;
+    height: 30px;
+  }
+
+  .ctrl-skip {
+    padding: 4px 7px;
+    font-size: 10px;
+  }
+
+  .player-timeline {
+    max-width: none;
+    gap: 6px;
+  }
+
+  .time-label {
+    width: 32px;
+    font-size: 10px;
+  }
+
+  .player-right {
+    display: contents;
+  }
+
+  .shortcut-pills-hint,
+  .volume-control {
+    display: none;
+  }
+
+  #player-mark-btn {
+    grid-area: mark;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  #player-bc-link {
+    grid-area: link;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 480px) {
+  .discovery-options {
+    grid-template-columns: 1fr;
+  }
+}
