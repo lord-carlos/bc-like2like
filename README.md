@@ -46,6 +46,7 @@ PORT=3000 bun run start
 | **`J`** or **`←`** | Rewind **-30s** |
 | **`;`** or **`↓`** | Next track in filtered table |
 | **`H`** or **`↑`** | Previous track in filtered table |
+| **`P`** | Mark / unmark current release into Saved Crate |
 | **`Shift + L`** / **`Shift + J`** | Skip **+60s** / **-60s** |
 | **`M`** | Mute / Unmute |
 | **`O`** | Open currently playing release on Bandcamp |

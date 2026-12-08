@@ -1165,10 +1165,23 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
   padding: 8px 12px;
   background: var(--bg-main);
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
+}
+
+.shortcut-keys {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.shortcut-action {
+  margin-left: auto;
+  text-align: right;
 }
 
 @media (max-width: 980px) {
