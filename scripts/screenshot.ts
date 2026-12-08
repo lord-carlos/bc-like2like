@@ -40,7 +40,7 @@ function parseArgs(): CliOptions {
 
   let outDir = defaultTemp;
   let viewports: ("desktop" | "mobile")[] = ["desktop", "mobile"];
-  let scenarios: string[] = ["default", "filters", "crate"];
+  let scenarios: string[] = ["default", "filters", "crate", "results"];
   let port = 3456;
   let url: string | undefined;
 
@@ -57,7 +57,7 @@ function parseArgs(): CliOptions {
       }
     } else if (arg === "--scenario" && args[i + 1]) {
       const val = args[++i];
-      scenarios = val === "all" ? ["default", "filters", "crate"] : val.split(",");
+      scenarios = val === "all" ? ["default", "filters", "crate", "results"] : val.split(",");
     } else if (arg === "--port" && args[i + 1]) {
       port = Number(args[++i]) || 3456;
     } else if (arg === "--url" && args[i + 1]) {
@@ -376,6 +376,39 @@ async function main() {
             if (closeBtn) closeBtn.click();
           })()`
         );
+      }
+
+      if (opts.scenarios.includes("results")) {
+        // Reset filters, collapse the drawers, and scroll the first card into view
+        await evaluateJs(
+          cdp,
+          `(() => {
+            const resetBtn = document.getElementById("clear-filters-btn");
+            if (resetBtn && !resetBtn.classList.contains("hidden")) resetBtn.click();
+
+            const optPanel = document.getElementById("discovery-options-panel");
+            const optBtn = document.getElementById("toggle-options-btn");
+            if (optPanel && !optPanel.classList.contains("hidden") && optBtn) optBtn.click();
+
+            const filterBody = document.getElementById("filter-collapsible-body");
+            const filterBtn = document.getElementById("toggle-filters-btn");
+            if (filterBody && !filterBody.classList.contains("hidden") && filterBtn) filterBtn.click();
+
+            const firstRow = document.querySelector("#results-tbody .release-row");
+            if (firstRow) {
+              firstRow.scrollIntoView({ block: "start" });
+              window.scrollBy(0, -8);
+            }
+          })()`
+        );
+        await Bun.sleep(200);
+        const shot = await cdp.send<{ data: string }>("Page.captureScreenshot", {
+          format: "png",
+          captureBeyondViewport: false,
+        });
+        const filePath = join(opts.outDir, `${vp}-results.png`);
+        writeFileSync(filePath, Buffer.from(shot.data, "base64"));
+        savedFiles.push(filePath);
       }
     }
 

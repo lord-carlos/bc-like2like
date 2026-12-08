@@ -717,7 +717,7 @@ function renderTableRows() {
           .join("");
 
     rowsHtml.push(`
-      <tr class="release-row ${isRowPlaying ? "playing" : ""}" data-key="${escapeHtml(rel.key)}">
+      <tr class="release-row ${isRowPlaying ? "playing" : ""} ${isExpanded ? "expanded" : ""}" data-key="${escapeHtml(rel.key)}">
         <td class="col-play">
           <button type="button" class="row-play-btn" data-play-key="${escapeHtml(rel.key)}" title="Play / Pause (K)">
             ${isRowPlaying && !isPaused ? "⏸" : "▶"}
@@ -757,7 +757,7 @@ function renderTableRows() {
           </span>
         </td>
         <td class="col-tracks">
-          <span class="tracks-count-pill">${rel.numStreamableTracks}</span>
+          <span class="tracks-count-pill">${rel.numStreamableTracks}<span class="tracks-word"> ${rel.numStreamableTracks === 1 ? "track" : "tracks"}</span></span>
         </td>
         <td class="col-duration">
           ${formatDuration(activeTrack?.duration || 0)}

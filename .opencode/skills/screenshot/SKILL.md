@@ -29,10 +29,11 @@ bun run screenshot
 You can customize the output directory, viewport, or scenario when needed:
 
 - `--viewport <desktop|mobile|all>` — Capture only `desktop` (`1440×900`), only `mobile` (`390×844`), or `all` (default: `all`).
-- `--scenario <default|filters|crate|all>` — Comma-separated list of scenarios to capture (default: `all`):
+- `--scenario <default|filters|crate|results|all>` — Comma-separated list of scenarios to capture (default: `all`):
   - `default`: Discovery options expanded, first release playing, album tracklist drawer open, bottom player active.
   - `filters`: Discovery options collapsed, Filters & Tags drawer expanded with an active tag filter selected.
   - `crate`: Saved Crate modal open with marked releases.
+  - `results`: Filters reset and collapsed, first release card scrolled into view (best for inspecting the mobile card layout and expanded drawer).
 - `--out <dir>` — Custom output directory (defaults to `$LOCALAPPDATA/Temp/opencode/screenshots` on Windows or `./screenshots`).
 - `--port <port>` — Custom ephemeral port for the mock server (default: `3456`).
 - `--url <url>` — Capture against an already-running server URL instead of spawning a new mock server.
