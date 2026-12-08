@@ -1,0 +1,1348 @@
+import type {
+  DetailsResponse,
+  DiscoveredRelease,
+  ExploreRequest,
+  ExploreResponse,
+  SearchResultItem,
+  SeedInfo,
+  SortOrder,
+  SupporterSampleMode,
+  TrackItem,
+} from "../src/types";
+
+// --- Application State ---
+let allReleases: DiscoveredRelease[] = [];
+let filteredReleases: DiscoveredRelease[] = [];
+let currentSeed: SeedInfo | null = null;
+let isMockMode = false;
+
+// Active playback state
+let playingReleaseKey: string | null = null;
+let playingTrackId: number | null = null;
+// Remembers which track index is selected per release (default 0 = featured track)
+const activeTrackIndexByRelease = new Map<string, number>();
+// Which album rows have their full tracklist drawer expanded
+const expandedAlbumKeys = new Set<string>();
+
+// Saved Crate (Marked Releases) stored in localStorage
+interface MarkedItem {
+  key: string;
+  title: string;
+  artist: string;
+  itemUrl: string;
+  artUrl: string;
+}
+const CRATE_STORAGE_KEY = "bc_like2like_marked_crate";
+const markedCrate = new Map<string, MarkedItem>();
+
+function loadCrateFromStorage() {
+  try {
+    const raw = localStorage.getItem(CRATE_STORAGE_KEY);
+    if (!raw) return;
+    const arr = JSON.parse(raw) as MarkedItem[];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (item?.key && item?.itemUrl) {
+          markedCrate.set(item.key, item);
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function saveCrateToStorage() {
+  try {
+    localStorage.setItem(CRATE_STORAGE_KEY, JSON.stringify(Array.from(markedCrate.values())));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+// Filter & Sort State
+const selectedTags = new Set<string>();
+let tagMatchMode: "OR" | "AND" = "OR";
+let searchQueryText = "";
+let minTracksFilter: number | null = null;
+let maxTracksFilter: number | null = null;
+let minSharedBuyers = 1;
+
+type TableSortColumn = "shared" | "title" | "artist" | "tracks" | "duration";
+let tableSortCol: TableSortColumn = "shared";
+let tableSortAsc = false;
+
+// Progressive background details cancellation token
+let detailsLoadGeneration = 0;
+
+// --- DOM Elements ---
+const mockCheckbox = document.getElementById("mock-mode-checkbox") as HTMLInputElement;
+const loadMockDemoBtn = document.getElementById("load-mock-demo-btn") as HTMLButtonElement;
+const openCrateBtn = document.getElementById("open-crate-btn") as HTMLButtonElement;
+const crateCountSpan = document.getElementById("crate-count") as HTMLSpanElement;
+const crateModal = document.getElementById("crate-modal") as HTMLDivElement;
+const crateModalCountSpan = document.getElementById("crate-modal-count") as HTMLSpanElement;
+const crateOpenAllBtn = document.getElementById("crate-open-all-btn") as HTMLButtonElement;
+const crateCopyBtn = document.getElementById("crate-copy-btn") as HTMLButtonElement;
+const crateClearBtn = document.getElementById("crate-clear-btn") as HTMLButtonElement;
+const closeCrateBtn = document.getElementById("close-crate-btn") as HTMLButtonElement;
+const crateListEl = document.getElementById("crate-list") as HTMLDivElement;
+
+const themeToggleBtn = document.getElementById("theme-toggle-btn") as HTMLButtonElement;
+const shortcutsHelpBtn = document.getElementById("shortcuts-help-btn") as HTMLButtonElement;
+const shortcutsModal = document.getElementById("shortcuts-modal") as HTMLDivElement;
+const closeShortcutsBtn = document.getElementById("close-shortcuts-btn") as HTMLButtonElement;
+
+const exploreForm = document.getElementById("explore-form") as HTMLFormElement;
+const urlInput = document.getElementById("bc-url-input") as HTMLInputElement;
+const searchDropdown = document.getElementById("search-dropdown") as HTMLDivElement;
+const toggleOptionsBtn = document.getElementById("toggle-options-btn") as HTMLButtonElement;
+const discoveryOptionsPanel = document.getElementById("discovery-options-panel") as HTMLDivElement;
+const exploreSubmitBtn = document.getElementById("explore-submit-btn") as HTMLButtonElement;
+
+const sortOrderSelect = document.getElementById("sort-order-select") as HTMLSelectElement;
+const supporterModeSelect = document.getElementById("supporter-mode-select") as HTMLSelectElement;
+const fanCountSelect = document.getElementById("fan-count-select") as HTMLSelectElement;
+const freshnessSelect = document.getElementById("freshness-select") as HTMLSelectElement;
+const maxResultsSelect = document.getElementById("max-results-select") as HTMLSelectElement;
+
+const seedBanner = document.getElementById("seed-banner") as HTMLElement;
+const statusMessage = document.getElementById("status-message") as HTMLDivElement;
+const filterSection = document.getElementById("filter-section") as HTMLElement;
+const toggleFiltersBtn = document.getElementById("toggle-filters-btn") as HTMLButtonElement;
+const activeFiltersSummary = document.getElementById("active-filters-summary") as HTMLSpanElement;
+const filterCollapsibleBody = document.getElementById("filter-collapsible-body") as HTMLDivElement;
+
+const tableSearchInput = document.getElementById("table-search-input") as HTMLInputElement;
+const trackPresetButtons = document.getElementById("track-preset-buttons") as HTMLDivElement;
+const minTracksInput = document.getElementById("min-tracks-input") as HTMLInputElement;
+const maxTracksInput = document.getElementById("max-tracks-input") as HTMLInputElement;
+const minSharedSelect = document.getElementById("min-shared-select") as HTMLSelectElement;
+const visibleCountBadge = document.getElementById("visible-count-badge") as HTMLSpanElement;
+const tagProgressBadge = document.getElementById("tag-progress-badge") as HTMLSpanElement;
+const clearFiltersBtn = document.getElementById("clear-filters-btn") as HTMLButtonElement;
+
+const tagModeOrBtn = document.getElementById("tag-mode-or") as HTMLButtonElement;
+const tagModeAndBtn = document.getElementById("tag-mode-and") as HTMLButtonElement;
+const tagCloud = document.getElementById("tag-cloud") as HTMLDivElement;
+
+const resultsTable = document.getElementById("results-table") as HTMLTableElement;
+const resultsTbody = document.getElementById("results-tbody") as HTMLTableSectionElement;
+
+// Audio Player Elements
+const audioEl = document.getElementById("audio-element") as HTMLAudioElement;
+const playerArt = document.getElementById("player-art") as HTMLImageElement;
+const playerTrackTitle = document.getElementById("player-track-title") as HTMLDivElement;
+const playerArtistRelease = document.getElementById("player-artist-release") as HTMLDivElement;
+const playerPrevBtn = document.getElementById("player-prev-btn") as HTMLButtonElement;
+const playerBackBtn = document.getElementById("player-back-btn") as HTMLButtonElement;
+const playerPlayBtn = document.getElementById("player-play-btn") as HTMLButtonElement;
+const playerFwdBtn = document.getElementById("player-fwd-btn") as HTMLButtonElement;
+const playerNextBtn = document.getElementById("player-next-btn") as HTMLButtonElement;
+const playerCurrentTime = document.getElementById("player-current-time") as HTMLSpanElement;
+const playerTotalTime = document.getElementById("player-total-time") as HTMLSpanElement;
+const playerSeekSlider = document.getElementById("player-seek-slider") as HTMLInputElement;
+const playerMuteBtn = document.getElementById("player-mute-btn") as HTMLButtonElement;
+const playerVolumeSlider = document.getElementById("player-volume-slider") as HTMLInputElement;
+const playerMarkBtn = document.getElementById("player-mark-btn") as HTMLButtonElement;
+const playerBcLink = document.getElementById("player-bc-link") as HTMLAnchorElement;
+
+// --- Utility Functions ---
+function formatDuration(seconds: number): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return "--:--";
+  const totalSec = Math.round(seconds);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function getActiveTrackForRelease(rel: DiscoveredRelease): TrackItem | null {
+  const idx = activeTrackIndexByRelease.get(rel.key) ?? 0;
+  return rel.tracks[idx] || rel.tracks[0] || rel.featuredTrack || null;
+}
+
+function showStatus(msg: string, isError = false) {
+  statusMessage.textContent = msg;
+  statusMessage.classList.remove("hidden");
+  statusMessage.classList.toggle("error", isError);
+}
+
+function hideStatus() {
+  statusMessage.classList.add("hidden");
+}
+
+// --- Theme Management (System / Dark / Light) ---
+type ThemePref = "system" | "dark" | "light";
+const THEME_STORAGE_KEY = "bc_like2like_theme";
+let currentThemePref: ThemePref = "system";
+const systemLightQuery = window.matchMedia("(prefers-color-scheme: light)");
+
+function getEffectiveTheme(pref: ThemePref): "dark" | "light" {
+  if (pref === "dark" || pref === "light") return pref;
+  return systemLightQuery.matches ? "light" : "dark";
+}
+
+function applyTheme(pref: ThemePref) {
+  currentThemePref = pref;
+  const effective = getEffectiveTheme(pref);
+  if (pref === "system") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", pref);
+  }
+  document.documentElement.style.colorScheme = effective;
+
+  if (pref === "system") {
+    themeToggleBtn.textContent = `◐ Auto (${effective === "dark" ? "Dark" : "Light"})`;
+  } else if (pref === "dark") {
+    themeToggleBtn.textContent = "🌙 Dark";
+  } else {
+    themeToggleBtn.textContent = "☀ Light";
+  }
+}
+
+function initTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY) as ThemePref | null;
+    if (saved === "dark" || saved === "light" || saved === "system") {
+      currentThemePref = saved;
+    }
+  } catch {
+    // ignore
+  }
+  applyTheme(currentThemePref);
+
+  systemLightQuery.addEventListener("change", () => {
+    if (currentThemePref === "system") {
+      applyTheme("system");
+    }
+  });
+}
+
+themeToggleBtn.addEventListener("click", () => {
+  const effective = getEffectiveTheme(currentThemePref);
+  // If on Auto, switch directly to the opposite of what is currently displayed;
+  // then cycle back through the other mode and Auto.
+  let next: ThemePref;
+  if (currentThemePref === "system") {
+    next = effective === "dark" ? "light" : "dark";
+  } else if (currentThemePref === "light") {
+    next = "dark";
+  } else {
+    next = "system";
+  }
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, next);
+  } catch {
+    // ignore
+  }
+  applyTheme(next);
+});
+
+// --- Initialization & Mock Mode Detection ---
+async function initApp() {
+  initTheme();
+  loadCrateFromStorage();
+  updateCrateUI();
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlMockParam = urlParams.get("mock") === "1" || urlParams.get("mock") === "true";
+
+  try {
+    const res = await fetch("/api/config");
+    const cfg = await res.json();
+    isMockMode = Boolean(cfg.defaultMockMode || urlMockParam);
+  } catch {
+    isMockMode = urlMockParam;
+  }
+
+  mockCheckbox.checked = isMockMode;
+
+  if (isMockMode) {
+    runExplore();
+  }
+}
+
+mockCheckbox.addEventListener("change", () => {
+  isMockMode = mockCheckbox.checked;
+});
+
+// Collapsible Discovery Options & Filters
+toggleOptionsBtn.addEventListener("click", () => {
+  const isHidden = discoveryOptionsPanel.classList.toggle("hidden");
+  toggleOptionsBtn.textContent = isHidden ? "⚙ Options ▸" : "⚙ Options ▾";
+});
+
+function setFiltersExpanded(expand: boolean) {
+  filterCollapsibleBody.classList.toggle("hidden", !expand);
+  toggleFiltersBtn.innerHTML = expand ? "⫧ Filters &amp; Tags ▾" : "⫧ Filters &amp; Tags ▸";
+}
+
+toggleFiltersBtn.addEventListener("click", () => {
+  const isCurrentlyHidden = filterCollapsibleBody.classList.contains("hidden");
+  setFiltersExpanded(isCurrentlyHidden);
+});
+
+loadMockDemoBtn.addEventListener("click", () => {
+  isMockMode = true;
+  mockCheckbox.checked = true;
+  runExplore();
+});
+
+// --- Search Box Autocomplete (when typing non-URL text) ---
+let searchDebounceTimer: number | null = null;
+
+urlInput.addEventListener("input", () => {
+  const val = urlInput.value.trim();
+  if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
+
+  if (!val || val.startsWith("http://") || val.startsWith("https://") || val.includes(".bandcamp.com")) {
+    searchDropdown.classList.add("hidden");
+    return;
+  }
+
+  searchDebounceTimer = window.setTimeout(async () => {
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(val)}${isMockMode ? "&mock=1" : ""}`);
+      const data = await res.json();
+      renderSearchDropdown(data.results || []);
+    } catch {
+      searchDropdown.classList.add("hidden");
+    }
+  }, 280);
+});
+
+function renderSearchDropdown(items: SearchResultItem[]) {
+  if (items.length === 0) {
+    searchDropdown.classList.add("hidden");
+    return;
+  }
+
+  searchDropdown.innerHTML = items
+    .map(
+      (item, idx) => `
+      <div class="search-result-item" data-idx="${idx}">
+        <img src="${escapeHtml(item.artUrl || "")}" alt="" />
+        <div class="search-result-meta">
+          <div class="search-result-title">${escapeHtml(item.title)}</div>
+          <div class="search-result-sub">${escapeHtml(item.artist)} • ${escapeHtml(item.info)}</div>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+
+  searchDropdown.classList.remove("hidden");
+
+  searchDropdown.querySelectorAll(".search-result-item").forEach((el) => {
+    el.addEventListener("click", () => {
+      const idx = Number((el as HTMLElement).dataset.idx);
+      const chosen = items[idx];
+      if (chosen) {
+        urlInput.value = chosen.url;
+        searchDropdown.classList.add("hidden");
+        runExplore();
+      }
+    });
+  });
+}
+
+document.addEventListener("click", (e) => {
+  if (!urlInput.contains(e.target as Node) && !searchDropdown.contains(e.target as Node)) {
+    searchDropdown.classList.add("hidden");
+  }
+});
+
+// --- Main Explore Action ---
+exploreForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  searchDropdown.classList.add("hidden");
+  runExplore();
+});
+
+async function runExplore() {
+  const inputUrl = urlInput.value.trim();
+  if (!inputUrl && !isMockMode) {
+    showStatus("Please paste a Bandcamp track or album URL.", true);
+    return;
+  }
+
+  detailsLoadGeneration++;
+  const currentGen = detailsLoadGeneration;
+
+  exploreSubmitBtn.disabled = true;
+  exploreSubmitBtn.textContent = "Exploring...";
+  showStatus(
+    isMockMode
+      ? "Loading offline mock dataset..."
+      : "Fetching supporters and scanning their collections..."
+  );
+
+  const reqBody: ExploreRequest = {
+    url: inputUrl,
+    sortOrder: sortOrderSelect.value as SortOrder,
+    supporterMode: supporterModeSelect.value as SupporterSampleMode,
+    fanCount: Number(fanCountSelect.value),
+    freshnessCount: Number(freshnessSelect.value),
+    maxResults: Number(maxResultsSelect?.value || 80),
+    mock: isMockMode,
+  };
+
+  try {
+    const res = await fetch("/api/explore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reqBody),
+    });
+
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      throw new Error(data.error || "Failed to explore release");
+    }
+
+    const exploreData = data as ExploreResponse;
+    currentSeed = exploreData.seed;
+    allReleases = exploreData.releases || [];
+
+    // Reset per-search view state
+    activeTrackIndexByRelease.clear();
+    expandedAlbumKeys.clear();
+    selectedTags.clear();
+    tableSortCol = reqBody.sortOrder === "newest" ? "shared" : "shared";
+    tableSortAsc = false;
+
+    renderSeedBanner(exploreData);
+
+    if (allReleases.length === 0) {
+      showStatus(
+        "No streamable co-purchases found for this release (or it has 0 public supporters). Try another release!",
+        false
+      );
+      filterSection.classList.add("hidden");
+      resultsTable.classList.add("hidden");
+      return;
+    }
+
+    hideStatus();
+    filterSection.classList.remove("hidden");
+    resultsTable.classList.remove("hidden");
+
+    applyFiltersAndRender();
+
+    // Launch progressive tag & album tracklist loading in batches
+    loadProgressiveDetails(currentGen);
+  } catch (err: any) {
+    showStatus(err?.message || "An error occurred while contacting Bandcamp.", true);
+  } finally {
+    exploreSubmitBtn.disabled = false;
+    exploreSubmitBtn.textContent = "Explore Supporters";
+  }
+}
+
+function renderSeedBanner(data: ExploreResponse) {
+  const s = data.seed;
+  seedBanner.classList.remove("hidden");
+  seedBanner.innerHTML = `
+    <div class="seed-info-left">
+      ${s.artUrl ? `<img class="seed-art" src="${escapeHtml(s.artUrl)}" alt="" />` : ""}
+      <div>
+        <div>
+          Seed: <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer" style="color: var(--accent); font-weight: 600; text-decoration: none;">
+            ${escapeHtml(s.title)}
+          </a> by <strong>${escapeHtml(s.artist)}</strong>
+          ${s.usedAlbumFallback ? `<span class="type-badge" title="Track had 0 supporters so we used its parent album">Album Fallback</span>` : ""}
+          ${data.mockMode ? `<span class="mock-pill-badge">TEST / MOCK DATA (Offline Audio)</span>` : ""}
+        </div>
+        <div style="font-size: 12px; color: var(--text-secondary);">
+          Sampled <strong>${s.sampledSupportersCount}</strong> of <strong>${s.totalSupportersFound}</strong> supporters • Discovered <strong>${data.releases.length}</strong> streamable releases
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// --- Progressive Background Loader for Tags & Full Album Tracklists ---
+async function loadProgressiveDetails(gen: number) {
+  const pending = allReleases.filter((r) => !r.detailsLoaded);
+  if (pending.length === 0) {
+    tagProgressBadge.classList.add("hidden");
+    renderTagCloud();
+    return;
+  }
+
+  const batchSize = 8;
+  let loadedCount = allReleases.length - pending.length;
+  tagProgressBadge.classList.remove("hidden");
+  tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})...`;
+
+  for (let i = 0; i < pending.length; i += batchSize) {
+    if (gen !== detailsLoadGeneration) return; // Cancelled by a newer search
+
+    const slice = pending.slice(i, i + batchSize);
+    try {
+      const res = await fetch("/api/details", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: slice.map((r) => ({ key: r.key, itemUrl: r.itemUrl })),
+          mock: isMockMode,
+        }),
+      });
+
+      if (gen !== detailsLoadGeneration) return;
+
+      if (res.ok) {
+        const data = (await res.json()) as DetailsResponse;
+        for (const rel of slice) {
+          const d = data.details?.[rel.key];
+          if (d) {
+            rel.tags = d.tags || [];
+            if (Array.isArray(d.tracks) && d.tracks.length > 0) {
+              rel.tracks = d.tracks;
+            }
+            if (d.numStreamableTracks) {
+              rel.numStreamableTracks = d.numStreamableTracks;
+            }
+          }
+          rel.detailsLoaded = true;
+          loadedCount++;
+        }
+
+        tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})...`;
+        applyFiltersAndRender();
+      }
+    } catch {
+      // Ignore single batch error and continue
+    }
+  }
+
+  if (gen === detailsLoadGeneration) {
+    tagProgressBadge.classList.add("hidden");
+    applyFiltersAndRender();
+  }
+}
+
+// --- Filtering & Sorting Engine ---
+function applyFiltersAndRender() {
+  const q = searchQueryText.toLowerCase().trim();
+
+  filteredReleases = allReleases.filter((rel) => {
+    // 1. Min shared buyers filter
+    if (rel.sharedSupportersCount < minSharedBuyers) return false;
+
+    // 2. Total tracks filter
+    if (minTracksFilter !== null && rel.numStreamableTracks < minTracksFilter) return false;
+    if (maxTracksFilter !== null && rel.numStreamableTracks > maxTracksFilter) return false;
+
+    // 3. Tag filter
+    if (selectedTags.size > 0) {
+      const relTagSet = new Set(rel.tags);
+      if (tagMatchMode === "OR") {
+        let hasAny = false;
+        for (const t of selectedTags) {
+          if (relTagSet.has(t)) {
+            hasAny = true;
+            break;
+          }
+        }
+        if (!hasAny) return false;
+      } else {
+        for (const t of selectedTags) {
+          if (!relTagSet.has(t)) return false;
+        }
+      }
+    }
+
+    // 4. Text search filter
+    if (q) {
+      const activeTrack = getActiveTrackForRelease(rel);
+      const matchTitle = rel.title.toLowerCase().includes(q);
+      const matchArtist = rel.artist.toLowerCase().includes(q);
+      const matchLabel = rel.label?.toLowerCase().includes(q) || false;
+      const matchTrack = activeTrack?.title.toLowerCase().includes(q) || false;
+      const matchTag = rel.tags.some((t) => t.includes(q));
+      if (!matchTitle && !matchArtist && !matchLabel && !matchTrack && !matchTag) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  // Sort filtered rows if column sorting is active
+  filteredReleases.sort((a, b) => {
+    let cmp = 0;
+    if (tableSortCol === "shared") {
+      cmp = a.sharedSupportersCount - b.sharedSupportersCount || a.alsoCollectedCount - b.alsoCollectedCount;
+    } else if (tableSortCol === "title") {
+      cmp = a.title.localeCompare(b.title);
+    } else if (tableSortCol === "artist") {
+      cmp = a.artist.localeCompare(b.artist);
+    } else if (tableSortCol === "tracks") {
+      cmp = a.numStreamableTracks - b.numStreamableTracks;
+    } else if (tableSortCol === "duration") {
+      const durA = getActiveTrackForRelease(a)?.duration || 0;
+      const durB = getActiveTrackForRelease(b)?.duration || 0;
+      cmp = durA - durB;
+    }
+    return tableSortAsc ? cmp : -cmp;
+  });
+
+  visibleCountBadge.textContent = `${filteredReleases.length} of ${allReleases.length} releases`;
+
+  const hasActiveFilter =
+    selectedTags.size > 0 ||
+    searchQueryText.trim() !== "" ||
+    minTracksFilter !== null ||
+    maxTracksFilter !== null ||
+    minSharedBuyers > 1;
+  clearFiltersBtn.classList.toggle("hidden", !hasActiveFilter);
+
+  const summaryParts: string[] = [];
+  if (selectedTags.size > 0) {
+    summaryParts.push(`Tags: ${Array.from(selectedTags).join(", ")}`);
+  }
+  if (minTracksFilter !== null || maxTracksFilter !== null) {
+    summaryParts.push(`Tracks: ${minTracksFilter ?? 1}–${maxTracksFilter ?? "∞"}`);
+  }
+  if (minSharedBuyers > 1) {
+    summaryParts.push(`${minSharedBuyers}+ buyers`);
+  }
+  if (searchQueryText.trim()) {
+    summaryParts.push(`"${searchQueryText.trim()}"`);
+  }
+  activeFiltersSummary.textContent = summaryParts.join(" • ");
+
+  renderTagCloud();
+  renderTableRows();
+}
+
+function renderTagCloud() {
+  const tagCounts = new Map<string, number>();
+  for (const rel of allReleases) {
+    for (const tag of rel.tags) {
+      tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+    }
+  }
+
+  const sortedTags = Array.from(tagCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 40);
+
+  if (sortedTags.length === 0) {
+    tagCloud.innerHTML = `<span class="muted-hint">Loading tags from release pages...</span>`;
+    return;
+  }
+
+  tagCloud.innerHTML = sortedTags
+    .map(([tag, count]) => {
+      const isSelected = selectedTags.has(tag);
+      return `<button type="button" class="tag-pill ${isSelected ? "selected" : ""}" data-tag="${escapeHtml(tag)}">
+        <span>${escapeHtml(tag)}</span>
+        <span class="tag-count">${count}</span>
+      </button>`;
+    })
+    .join("");
+
+  tagCloud.querySelectorAll(".tag-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tag = (btn as HTMLElement).dataset.tag;
+      if (!tag) return;
+      toggleTagFilter(tag);
+    });
+  });
+}
+
+function toggleTagFilter(tag: string) {
+  if (selectedTags.has(tag)) {
+    selectedTags.delete(tag);
+  } else {
+    selectedTags.add(tag);
+  }
+  applyFiltersAndRender();
+}
+
+function renderTableRows() {
+  if (filteredReleases.length === 0) {
+    resultsTbody.innerHTML = `
+      <tr>
+        <td colspan="10" style="text-align: center; padding: 32px; color: var(--text-secondary);">
+          No releases match your current filters. Click <strong>Reset Filters</strong> to clear.
+        </td>
+      </tr>
+    `;
+    return;
+  }
+
+  const rowsHtml: string[] = [];
+
+  filteredReleases.forEach((rel, rowIdx) => {
+    const activeTrack = getActiveTrackForRelease(rel);
+    const isRowPlaying = playingReleaseKey === rel.key;
+    const isPaused = audioEl.paused;
+    const isExpanded = expandedAlbumKeys.has(rel.key);
+    const isMarked = markedCrate.has(rel.key);
+
+    const sharedClass =
+      rel.sharedSupportersCount >= 4
+        ? "high-overlap"
+        : rel.sharedSupportersCount >= 2
+        ? "med-overlap"
+        : "";
+
+    const supporterNamesTooltip = rel.sharedSupporters
+      .map((s) => s.name || s.username)
+      .join(", ");
+
+    const hasMultipleTracks = rel.numStreamableTracks > 1 || rel.tracks.length > 1;
+
+    const tagsHtml = !rel.detailsLoaded
+      ? `<span class="muted-hint">loading...</span>`
+      : rel.tags.length === 0
+      ? `<span class="muted-hint">—</span>`
+      : rel.tags
+          .slice(0, 6)
+          .map((t) => {
+            const sel = selectedTags.has(t) ? "selected" : "";
+            return `<span class="tag-pill ${sel}" data-row-tag="${escapeHtml(t)}">${escapeHtml(t)}</span>`;
+          })
+          .join("");
+
+    rowsHtml.push(`
+      <tr class="release-row ${isRowPlaying ? "playing" : ""}" data-key="${escapeHtml(rel.key)}">
+        <td class="col-play">
+          <button type="button" class="row-play-btn" data-play-key="${escapeHtml(rel.key)}" title="Play / Pause (K)">
+            ${isRowPlaying && !isPaused ? "⏸" : "▶"}
+          </button>
+        </td>
+        <td class="col-mark">
+          <button type="button" class="row-mark-btn ${isMarked ? "marked" : ""}" data-mark-key="${escapeHtml(rel.key)}" title="Mark / Unmark in Saved Crate (P)">
+            ${isMarked ? "★" : "☆"}
+          </button>
+        </td>
+        <td class="col-art">
+          <img class="row-art" src="${escapeHtml(rel.thumbUrl || rel.artUrl)}" alt="" loading="lazy" />
+        </td>
+        <td class="col-title">
+          <div class="release-title-line">
+            <span>${escapeHtml(rel.title)}</span>
+            <span class="type-badge">${rel.itemType === "album" ? "Album" : "Track"}</span>
+          </div>
+          <div class="active-track-sub">
+            <span>♪ ${escapeHtml(activeTrack?.title || rel.title)}</span>
+            ${
+              hasMultipleTracks
+                ? `<button type="button" class="expand-tracks-btn" data-expand-key="${escapeHtml(rel.key)}" title="View and switch between all tracks on this album">
+                    ${isExpanded ? "▾ Hide tracks" : `▸ ${rel.numStreamableTracks} tracks`}
+                  </button>`
+                : ""
+            }
+          </div>
+        </td>
+        <td class="col-artist">
+          <div class="artist-name">${escapeHtml(rel.artist)}</div>
+          ${rel.label ? `<div class="label-name">${escapeHtml(rel.label)}</div>` : ""}
+        </td>
+        <td class="col-shared">
+          <span class="shared-badge ${sharedClass}" title="Bought by: ${escapeHtml(supporterNamesTooltip)}">
+            ★ ${rel.sharedSupportersCount} ${rel.sharedSupportersCount === 1 ? "buyer" : "buyers"}
+          </span>
+        </td>
+        <td class="col-tracks">
+          <span class="tracks-count-pill">${rel.numStreamableTracks}</span>
+        </td>
+        <td class="col-duration">
+          ${formatDuration(activeTrack?.duration || 0)}
+        </td>
+        <td class="col-tags">
+          <div class="row-tags">${tagsHtml}</div>
+        </td>
+        <td class="col-link">
+          <a href="${escapeHtml(rel.itemUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs" onclick="event.stopPropagation()">
+            BC ↗
+          </a>
+        </td>
+      </tr>
+    `);
+
+    if (isExpanded) {
+      const currentIdx = activeTrackIndexByRelease.get(rel.key) ?? 0;
+      const trackButtonsHtml = rel.tracks
+        .map((t, idx) => {
+          const isSubActive = idx === currentIdx && isRowPlaying;
+          return `<button type="button" class="subtrack-btn ${isSubActive ? "active-subtrack" : ""}" data-subtrack-key="${escapeHtml(rel.key)}" data-subtrack-idx="${idx}">
+            <span>${t.trackNumber}. ${escapeHtml(t.title)}</span>
+            <span style="opacity:0.65;">(${formatDuration(t.duration)})</span>
+          </button>`;
+        })
+        .join("");
+
+      rowsHtml.push(`
+        <tr class="album-tracks-drawer-row">
+          <td colspan="10">
+            <div class="album-tracklist">
+              ${trackButtonsHtml}
+              ${
+                !rel.detailsLoaded && rel.tracks.length < rel.numStreamableTracks
+                  ? `<span class="muted-hint" style="align-self:center;">Loading full album tracklist...</span>`
+                  : ""
+              }
+            </div>
+          </td>
+        </tr>
+      `);
+    }
+  });
+
+  resultsTbody.innerHTML = rowsHtml.join("");
+}
+
+// --- Table Event Delegation ---
+resultsTbody.addEventListener("click", (e) => {
+  const target = e.target as HTMLElement;
+
+  // 0. Mark / Star button clicked inside row
+  const markBtn = target.closest("[data-mark-key]") as HTMLElement | null;
+  if (markBtn) {
+    e.stopPropagation();
+    const key = markBtn.dataset.markKey;
+    if (key) toggleMarkReleaseByKey(key);
+    return;
+  }
+
+  // 1. Tag pill clicked inside row
+  const tagEl = target.closest("[data-row-tag]") as HTMLElement | null;
+  if (tagEl) {
+    e.stopPropagation();
+    const tag = tagEl.dataset.rowTag;
+    if (tag) toggleTagFilter(tag);
+    return;
+  }
+
+  // 2. Expand/collapse album tracklist button
+  const expandBtn = target.closest("[data-expand-key]") as HTMLElement | null;
+  if (expandBtn) {
+    e.stopPropagation();
+    const key = expandBtn.dataset.expandKey;
+    if (key) {
+      if (expandedAlbumKeys.has(key)) expandedAlbumKeys.delete(key);
+      else expandedAlbumKeys.add(key);
+      renderTableRows();
+    }
+    return;
+  }
+
+  // 3. Specific sub-track inside expanded album drawer clicked
+  const subtrackBtn = target.closest("[data-subtrack-key]") as HTMLElement | null;
+  if (subtrackBtn) {
+    e.stopPropagation();
+    const key = subtrackBtn.dataset.subtrackKey!;
+    const idx = Number(subtrackBtn.dataset.subtrackIdx || 0);
+    activeTrackIndexByRelease.set(key, idx);
+    playReleaseByKey(key, true);
+    return;
+  }
+
+  // 4. Play button or anywhere else on the release row
+  const rowEl = target.closest(".release-row") as HTMLElement | null;
+  if (rowEl && rowEl.dataset.key) {
+    const key = rowEl.dataset.key;
+    if (playingReleaseKey === key) {
+      togglePlayPause();
+    } else {
+      playReleaseByKey(key, true);
+    }
+  }
+});
+
+// Column Sorting Click Handlers
+document.querySelectorAll("th.sortable").forEach((th) => {
+  th.addEventListener("click", () => {
+    const col = (th as HTMLElement).dataset.sort as TableSortColumn;
+    if (!col) return;
+    if (tableSortCol === col) {
+      tableSortAsc = !tableSortAsc;
+    } else {
+      tableSortCol = col;
+      tableSortAsc = col === "title" || col === "artist";
+    }
+
+    document.querySelectorAll("th.sortable").forEach((el) => {
+      el.classList.remove("active-sort");
+      const baseText = (el.textContent || "").replace(/[↑↓]\s*$/, "").trim();
+      el.textContent = baseText;
+    });
+
+    th.classList.add("active-sort");
+    const baseText = (th.textContent || "").replace(/[↑↓]\s*$/, "").trim();
+    th.textContent = `${baseText} ${tableSortAsc ? "↑" : "↓"}`;
+
+    applyFiltersAndRender();
+  });
+});
+
+// --- Filter Bar Listeners ---
+tableSearchInput.addEventListener("input", () => {
+  searchQueryText = tableSearchInput.value;
+  applyFiltersAndRender();
+});
+
+trackPresetButtons.querySelectorAll(".chip-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    trackPresetButtons.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    const preset = (btn as HTMLElement).dataset.preset;
+    if (preset === "single") {
+      minTracksFilter = 1;
+      maxTracksFilter = 1;
+    } else if (preset === "ep") {
+      minTracksFilter = 2;
+      maxTracksFilter = 5;
+    } else if (preset === "album") {
+      minTracksFilter = 6;
+      maxTracksFilter = null;
+    } else {
+      minTracksFilter = null;
+      maxTracksFilter = null;
+    }
+    minTracksInput.value = minTracksFilter !== null ? String(minTracksFilter) : "";
+    maxTracksInput.value = maxTracksFilter !== null ? String(maxTracksFilter) : "";
+    applyFiltersAndRender();
+  });
+});
+
+function onTrackRangeManualInput() {
+  trackPresetButtons.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
+  const minVal = parseInt(minTracksInput.value, 10);
+  const maxVal = parseInt(maxTracksInput.value, 10);
+  minTracksFilter = Number.isFinite(minVal) && minVal > 0 ? minVal : null;
+  maxTracksFilter = Number.isFinite(maxVal) && maxVal > 0 ? maxVal : null;
+  applyFiltersAndRender();
+}
+
+minTracksInput.addEventListener("input", onTrackRangeManualInput);
+maxTracksInput.addEventListener("input", onTrackRangeManualInput);
+
+minSharedSelect.addEventListener("change", () => {
+  minSharedBuyers = Number(minSharedSelect.value) || 1;
+  applyFiltersAndRender();
+});
+
+tagModeOrBtn.addEventListener("click", () => {
+  tagMatchMode = "OR";
+  tagModeOrBtn.classList.add("active");
+  tagModeAndBtn.classList.remove("active");
+  applyFiltersAndRender();
+});
+
+tagModeAndBtn.addEventListener("click", () => {
+  tagMatchMode = "AND";
+  tagModeAndBtn.classList.add("active");
+  tagModeOrBtn.classList.remove("active");
+  applyFiltersAndRender();
+});
+
+clearFiltersBtn.addEventListener("click", () => {
+  selectedTags.clear();
+  searchQueryText = "";
+  tableSearchInput.value = "";
+  minTracksFilter = null;
+  maxTracksFilter = null;
+  minTracksInput.value = "";
+  maxTracksInput.value = "";
+  minSharedBuyers = 1;
+  minSharedSelect.value = "1";
+  trackPresetButtons.querySelectorAll(".chip-btn").forEach((b) => {
+    b.classList.toggle("active", (b as HTMLElement).dataset.preset === "all");
+  });
+  applyFiltersAndRender();
+});
+
+// --- Saved Crate (Marking with P) ---
+function toggleMarkReleaseByKey(key: string) {
+  if (markedCrate.has(key)) {
+    markedCrate.delete(key);
+  } else {
+    const rel = allReleases.find((r) => r.key === key);
+    if (rel) {
+      markedCrate.set(key, {
+        key: rel.key,
+        title: rel.title,
+        artist: rel.artist,
+        itemUrl: rel.itemUrl,
+        artUrl: rel.thumbUrl || rel.artUrl,
+      });
+    }
+  }
+  saveCrateToStorage();
+  updateCrateUI();
+  renderTableRows();
+}
+
+function updateCrateUI() {
+  const count = markedCrate.size;
+  crateCountSpan.textContent = String(count);
+  crateModalCountSpan.textContent = String(count);
+
+  if (playingReleaseKey) {
+    const isCurrentMarked = markedCrate.has(playingReleaseKey);
+    playerMarkBtn.classList.remove("disabled");
+    playerMarkBtn.textContent = isCurrentMarked ? "★ Marked" : "☆ Mark";
+    playerMarkBtn.classList.toggle("btn-marked-active", isCurrentMarked);
+  } else {
+    playerMarkBtn.classList.add("disabled");
+    playerMarkBtn.textContent = "☆ Mark";
+    playerMarkBtn.classList.remove("btn-marked-active");
+  }
+
+  renderCrateList();
+}
+
+function renderCrateList() {
+  const items = Array.from(markedCrate.values());
+  if (items.length === 0) {
+    crateListEl.innerHTML = `<div class="muted-hint" style="padding: 20px; text-align: center;">No releases marked yet. Press <kbd>P</kbd> while playing a track or click ☆ next to any row.</div>`;
+    return;
+  }
+
+  crateListEl.innerHTML = items
+    .map(
+      (item) => `
+      <div class="crate-item">
+        <img src="${escapeHtml(item.artUrl)}" alt="" />
+        <div class="crate-item-info">
+          <div class="crate-item-title">${escapeHtml(item.title)}</div>
+          <div class="crate-item-artist">${escapeHtml(item.artist)}</div>
+        </div>
+        <a href="${escapeHtml(item.itemUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">Open ↗</a>
+        <button type="button" class="btn btn-ghost btn-xs" data-remove-crate="${escapeHtml(item.key)}">✕</button>
+      </div>
+    `
+    )
+    .join("");
+
+  crateListEl.querySelectorAll("[data-remove-crate]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = (btn as HTMLElement).dataset.removeCrate;
+      if (k) toggleMarkReleaseByKey(k);
+    });
+  });
+}
+
+// --- Native HTML5 Audio Player & Controls ---
+function playReleaseByKey(key: string, forceReload = false) {
+  const rel = allReleases.find((r) => r.key === key);
+  if (!rel) return;
+
+  const track = getActiveTrackForRelease(rel);
+  if (!track || !track.streamUrl) return;
+
+  // Automatically fold out the "X tracks" drawer when playing an album with multiple tracks
+  if (rel.numStreamableTracks > 1 || rel.tracks.length > 1) {
+    expandedAlbumKeys.add(rel.key);
+  }
+
+  const isSameTrack = playingReleaseKey === key && playingTrackId === track.id;
+  if (isSameTrack && !forceReload) {
+    togglePlayPause();
+    return;
+  }
+
+  // Stop any previous track immediately and load the new stream
+  audioEl.pause();
+  playingReleaseKey = rel.key;
+  playingTrackId = track.id;
+
+  audioEl.src = track.streamUrl;
+  audioEl.currentTime = 0;
+  audioEl.play().catch((err) => {
+    console.warn("Playback failed:", err);
+  });
+
+  // Update sticky player bar UI
+  playerArt.src = rel.artUrl || rel.thumbUrl;
+  playerTrackTitle.textContent = track.title;
+  playerArtistRelease.textContent = `${rel.artist} — ${rel.title}`;
+  playerTotalTime.textContent = formatDuration(track.duration);
+  playerCurrentTime.textContent = "0:00";
+  playerSeekSlider.value = "0";
+
+  playerBcLink.href = rel.itemUrl;
+  playerBcLink.classList.remove("disabled");
+
+  updateCrateUI();
+  renderTableRows();
+  scrollPlayingRowIntoView();
+}
+
+function togglePlayPause() {
+  if (!playingReleaseKey) {
+    if (filteredReleases.length > 0) {
+      playReleaseByKey(filteredReleases[0].key, true);
+    }
+    return;
+  }
+
+  if (audioEl.paused) {
+    audioEl.play().catch(() => {});
+  } else {
+    audioEl.pause();
+  }
+}
+
+function playNextTrackInTable() {
+  if (filteredReleases.length === 0) return;
+  if (!playingReleaseKey) {
+    playReleaseByKey(filteredReleases[0].key, true);
+    return;
+  }
+
+  const currentIdx = filteredReleases.findIndex((r) => r.key === playingReleaseKey);
+  const nextIdx = currentIdx === -1 || currentIdx + 1 >= filteredReleases.length ? 0 : currentIdx + 1;
+  playReleaseByKey(filteredReleases[nextIdx].key, true);
+}
+
+function playPrevTrackInTable() {
+  if (filteredReleases.length === 0) return;
+  if (!playingReleaseKey) {
+    playReleaseByKey(filteredReleases[0].key, true);
+    return;
+  }
+
+  // If more than 4 seconds into track, restart track; if pressed rapidly, go to previous row
+  const currentIdx = filteredReleases.findIndex((r) => r.key === playingReleaseKey);
+  const prevIdx = currentIdx <= 0 ? filteredReleases.length - 1 : currentIdx - 1;
+  playReleaseByKey(filteredReleases[prevIdx].key, true);
+}
+
+function skipSeconds(deltaSeconds: number) {
+  if (!playingReleaseKey || !audioEl.src) return;
+  const duration = Number.isFinite(audioEl.duration) && audioEl.duration > 0
+    ? audioEl.duration
+    : getActiveTrackForRelease(allReleases.find((r) => r.key === playingReleaseKey)!)?.duration || 0;
+
+  const nextTime = Math.max(0, Math.min(duration || 9999, audioEl.currentTime + deltaSeconds));
+  audioEl.currentTime = nextTime;
+}
+
+function scrollPlayingRowIntoView() {
+  if (!playingReleaseKey) return;
+  const row = resultsTbody.querySelector(`.release-row[data-key="${CSS.escape(playingReleaseKey)}"]`);
+  if (row) {
+    row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+// Audio Element Events
+audioEl.addEventListener("play", () => {
+  playerPlayBtn.textContent = "⏸";
+  renderTableRows();
+});
+
+audioEl.addEventListener("pause", () => {
+  playerPlayBtn.textContent = "▶";
+  renderTableRows();
+});
+
+audioEl.addEventListener("timeupdate", () => {
+  const cur = audioEl.currentTime || 0;
+  const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : 0;
+  playerCurrentTime.textContent = formatDuration(cur);
+  if (dur > 0) {
+    playerTotalTime.textContent = formatDuration(dur);
+    playerSeekSlider.value = String((cur / dur) * 100);
+  }
+});
+
+audioEl.addEventListener("ended", () => {
+  // If playing an album and there is a next track inside this album, play it next!
+  if (playingReleaseKey) {
+    const currentRel = allReleases.find((r) => r.key === playingReleaseKey);
+    if (currentRel && currentRel.tracks.length > 1) {
+      const curTrackIdx = activeTrackIndexByRelease.get(currentRel.key) ?? 0;
+      if (curTrackIdx + 1 < currentRel.tracks.length) {
+        activeTrackIndexByRelease.set(currentRel.key, curTrackIdx + 1);
+        playReleaseByKey(currentRel.key, true);
+        return;
+      }
+    }
+  }
+  playNextTrackInTable();
+});
+
+// Player Buttons & Sliders
+playerPlayBtn.addEventListener("click", togglePlayPause);
+playerNextBtn.addEventListener("click", playNextTrackInTable);
+playerPrevBtn.addEventListener("click", playPrevTrackInTable);
+playerFwdBtn.addEventListener("click", () => skipSeconds(30));
+playerBackBtn.addEventListener("click", () => skipSeconds(-30));
+
+playerSeekSlider.addEventListener("input", () => {
+  const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : 0;
+  if (dur > 0) {
+    const pct = Number(playerSeekSlider.value) / 100;
+    audioEl.currentTime = pct * dur;
+  }
+});
+
+playerMuteBtn.addEventListener("click", () => {
+  audioEl.muted = !audioEl.muted;
+  playerMuteBtn.textContent = audioEl.muted ? "🔇" : "🔊";
+});
+
+playerVolumeSlider.addEventListener("input", () => {
+  audioEl.volume = Number(playerVolumeSlider.value);
+  if (audioEl.volume > 0 && audioEl.muted) {
+    audioEl.muted = false;
+    playerMuteBtn.textContent = "🔊";
+  }
+});
+
+// --- Global Keyboard Shortcuts ---
+document.addEventListener("keydown", (e) => {
+  const activeTag = (document.activeElement?.tagName || "").toLowerCase();
+  const isTyping =
+    activeTag === "input" ||
+    activeTag === "textarea" ||
+    activeTag === "select" ||
+    (document.activeElement as HTMLElement)?.isContentEditable;
+
+  // Allow Escape to blur inputs or close modal
+  if (e.key === "Escape") {
+    if (!shortcutsModal.classList.contains("hidden")) {
+      shortcutsModal.classList.add("hidden");
+      return;
+    }
+    if (!crateModal.classList.contains("hidden")) {
+      crateModal.classList.add("hidden");
+      return;
+    }
+    if (isTyping) {
+      (document.activeElement as HTMLElement).blur();
+      searchDropdown.classList.add("hidden");
+    }
+    return;
+  }
+
+  // Do not trigger media shortcuts when typing in an input field (except range sliders)
+  if (isTyping && (document.activeElement as HTMLInputElement)?.type !== "range") {
+    return;
+  }
+
+  if (e.code === "Space" || e.key === "k" || e.key === "K") {
+    e.preventDefault();
+    togglePlayPause();
+  } else if (e.key === ";" || e.key === ":" || e.key === "n" || e.key === "N" || e.key === "ArrowDown") {
+    e.preventDefault();
+    playNextTrackInTable();
+  } else if (e.key === "h" || e.key === "H" || e.key === "ArrowUp") {
+    e.preventDefault();
+    playPrevTrackInTable();
+  } else if (e.key === "p" || e.key === "P") {
+    e.preventDefault();
+    if (playingReleaseKey) {
+      toggleMarkReleaseByKey(playingReleaseKey);
+    }
+  } else if (e.key === "l" || e.key === "L" || e.key === "ArrowRight") {
+    e.preventDefault();
+    skipSeconds(e.shiftKey ? 60 : 30);
+  } else if (e.key === "j" || e.key === "J" || e.key === "ArrowLeft") {
+    e.preventDefault();
+    skipSeconds(e.shiftKey ? -60 : -30);
+  } else if (e.key === "m" || e.key === "M") {
+    e.preventDefault();
+    audioEl.muted = !audioEl.muted;
+    playerMuteBtn.textContent = audioEl.muted ? "🔇" : "🔊";
+  } else if (e.key === "o" || e.key === "O") {
+    if (playingReleaseKey) {
+      const rel = allReleases.find((r) => r.key === playingReleaseKey);
+      if (rel?.itemUrl) {
+        window.open(rel.itemUrl, "_blank", "noopener,noreferrer");
+      }
+    }
+  } else if (e.key === "/") {
+    e.preventDefault();
+    setFiltersExpanded(true);
+    tableSearchInput.focus();
+  } else if (e.key === "?") {
+    e.preventDefault();
+    shortcutsModal.classList.toggle("hidden");
+  }
+});
+
+// Shortcuts & Crate Modal Toggles
+playerMarkBtn.addEventListener("click", () => {
+  if (playingReleaseKey) {
+    toggleMarkReleaseByKey(playingReleaseKey);
+  }
+});
+
+openCrateBtn.addEventListener("click", () => {
+  renderCrateList();
+  crateModal.classList.remove("hidden");
+});
+
+closeCrateBtn.addEventListener("click", () => {
+  crateModal.classList.add("hidden");
+});
+
+crateModal.addEventListener("click", (e) => {
+  if (e.target === crateModal) {
+    crateModal.classList.add("hidden");
+  }
+});
+
+crateOpenAllBtn.addEventListener("click", () => {
+  const items = Array.from(markedCrate.values());
+  for (const item of items) {
+    window.open(item.itemUrl, "_blank", "noopener,noreferrer");
+  }
+});
+
+crateCopyBtn.addEventListener("click", async () => {
+  const urls = Array.from(markedCrate.values())
+    .map((item) => item.itemUrl)
+    .join("\n");
+  if (!urls) return;
+  try {
+    await navigator.clipboard.writeText(urls);
+    crateCopyBtn.textContent = "Copied!";
+    setTimeout(() => {
+      crateCopyBtn.textContent = "Copy URLs";
+    }, 1500);
+  } catch {
+    // ignore
+  }
+});
+
+crateClearBtn.addEventListener("click", () => {
+  markedCrate.clear();
+  saveCrateToStorage();
+  updateCrateUI();
+  renderTableRows();
+});
+
+shortcutsHelpBtn.addEventListener("click", () => {
+  shortcutsModal.classList.remove("hidden");
+});
+
+closeShortcutsBtn.addEventListener("click", () => {
+  shortcutsModal.classList.add("hidden");
+});
+
+shortcutsModal.addEventListener("click", (e) => {
+  if (e.target === shortcutsModal) {
+    shortcutsModal.classList.add("hidden");
+  }
+});
+
+// Start app
+initApp();

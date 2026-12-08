@@ -1,0 +1,586 @@
+import type {
+  DetailsRequest,
+  DetailsResponse,
+  DiscoveredRelease,
+  ExploreRequest,
+  ExploreResponse,
+  ReleaseDetails,
+  SearchResultItem,
+  SeedInfo,
+  SupporterBadge,
+  TrackItem,
+} from "./types";
+
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function getHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    "User-Agent": USER_AGENT,
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    ...extra,
+  };
+  const identity = process.env.BANDCAMP_IDENTITY?.trim();
+  if (identity) {
+    headers["Cookie"] = identity.startsWith("identity=") ? identity : `identity=${identity}`;
+  }
+  return headers;
+}
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+// Simple LRU cache for release details (tags + tracklists)
+const detailsCache = new Map<string, ReleaseDetails>();
+const MAX_CACHE_SIZE = 500;
+
+function cacheReleaseDetails(key: string, details: ReleaseDetails) {
+  if (detailsCache.size >= MAX_CACHE_SIZE) {
+    const firstKey = detailsCache.keys().next().value;
+    if (firstKey) detailsCache.delete(firstKey);
+  }
+  detailsCache.set(key, details);
+}
+
+interface ParsedReleasePage {
+  tralbumType: "a" | "t";
+  tralbumId: number;
+  title: string;
+  artist: string;
+  artUrl?: string;
+  albumUrl?: string | null;
+  tags: string[];
+  tracks: TrackItem[];
+}
+
+export async function parseBandcampReleasePage(inputUrl: string): Promise<ParsedReleasePage> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(inputUrl.trim());
+  } catch {
+    throw new Error("Please enter a valid Bandcamp track or album URL.");
+  }
+
+  const res = await fetch(parsedUrl.toString(), {
+    headers: getHeaders(),
+    redirect: "follow",
+  });
+
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Bandcamp page (HTTP ${res.status}).`);
+  }
+
+  const html = await res.text();
+
+  // 1. Parse bc-page-properties or data-tralbum
+  const propMatch =
+    html.match(/name="bc-page-properties"\s+content="([^"]+)"/i) ||
+    html.match(/content="([^"]+)"\s+name="bc-page-properties"/i);
+
+  const tralbumAttrMatch = html.match(/data-tralbum="([^"]+)"/i);
+
+  let tralbumData: any = null;
+  if (tralbumAttrMatch) {
+    try {
+      tralbumData = JSON.parse(decodeHtmlEntities(tralbumAttrMatch[1]));
+    } catch {
+      // ignore fallback
+    }
+  }
+
+  let itemType: "a" | "t" | null = null;
+  let itemId: number | null = null;
+
+  if (propMatch) {
+    try {
+      const props = JSON.parse(decodeHtmlEntities(propMatch[1]));
+      if (props.item_type === "a" || props.item_type === "t") {
+        itemType = props.item_type;
+      }
+      if (typeof props.item_id === "number") {
+        itemId = props.item_id;
+      }
+    } catch {
+      // fallback to tralbumData
+    }
+  }
+
+  if ((!itemType || !itemId) && tralbumData) {
+    itemType = tralbumData.item_type === "track" || tralbumData.item_type === "t" ? "t" : "a";
+    itemId = Number(tralbumData.id);
+  }
+
+  if (!itemType || !itemId) {
+    throw new Error("Could not detect a Bandcamp track or album on that URL.");
+  }
+
+  // 2. Title & Artist
+  let title = tralbumData?.current?.title || "";
+  let artist = tralbumData?.artist || "";
+
+  if (!title) {
+    const ogTitleMatch =
+      html.match(/property="og:title"\s+content="([^"]+)"/i) ||
+      html.match(/content="([^"]+)"\s+property="og:title"/i);
+    if (ogTitleMatch) {
+      const fullOg = decodeHtmlEntities(ogTitleMatch[1]);
+      const byParts = fullOg.split(/,\s*by\s+/i);
+      title = byParts[0] || fullOg;
+      if (!artist && byParts[1]) artist = byParts[1];
+    }
+  }
+
+  // 3. Artwork
+  let artUrl: string | undefined;
+  if (tralbumData?.art_id) {
+    artUrl = `https://f4.bcbits.com/img/a${tralbumData.art_id}_16.jpg`;
+  } else {
+    const ogImageMatch =
+      html.match(/property="og:image"\s+content="([^"]+)"/i) ||
+      html.match(/content="([^"]+)"\s+property="og:image"/i);
+    if (ogImageMatch) artUrl = decodeHtmlEntities(ogImageMatch[1]);
+  }
+
+  // 4. Tags
+  const tags: string[] = [];
+  const tagSeen = new Set<string>();
+  const tagRegex = /<a[^>]+class="[^"]*\btag\b[^"]*"[^>]*>([\s\S]*?)<\/a>/gi;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = tagRegex.exec(html)) !== null) {
+    const rawTag = decodeHtmlEntities(tagMatch[1].replace(/<[^>]+>/g, "").trim()).toLowerCase();
+    if (rawTag && !tagSeen.has(rawTag)) {
+      tagSeen.add(rawTag);
+      tags.push(rawTag);
+    }
+  }
+
+  // 5. Tracks from data-tralbum
+  const tracks: TrackItem[] = [];
+  if (Array.isArray(tralbumData?.trackinfo)) {
+    for (let i = 0; i < tralbumData.trackinfo.length; i++) {
+      const t = tralbumData.trackinfo[i];
+      const streamUrl = t?.file?.["mp3-128"] || "";
+      if (!streamUrl) continue;
+      tracks.push({
+        id: Number(t.track_id || t.id || i + 1),
+        title: String(t.title || `Track ${i + 1}`),
+        artist: t.artist || artist || null,
+        trackNumber: Number(t.track_num || i + 1),
+        duration: Number(t.duration || 0),
+        streamUrl: streamUrl.startsWith("//") ? `https:${streamUrl}` : streamUrl,
+      });
+    }
+  }
+
+  // 6. Parent album URL if this is a track page
+  let albumUrl: string | null = null;
+  if (itemType === "t") {
+    const albumHrefMatch = html.match(/href="(\/album\/[^"?#]+)"/i);
+    if (albumHrefMatch) {
+      albumUrl = `${parsedUrl.origin}${albumHrefMatch[1]}`;
+    }
+  }
+
+  return {
+    tralbumType: itemType,
+    tralbumId: itemId,
+    title: title || "Untitled Release",
+    artist: artist || "Unknown Artist",
+    artUrl,
+    albumUrl,
+    tags,
+    tracks,
+  };
+}
+
+interface RawCollector {
+  fan_id: number;
+  username: string;
+  name: string;
+  url: string;
+  mod_date?: string;
+}
+
+async function fetchReleaseCollectors(
+  originHost: string,
+  tralbumType: "a" | "t",
+  tralbumId: number,
+  count = 500
+): Promise<RawCollector[]> {
+  const endpoint = `https://${originHost}/api/tralbumcollectors/2/thumbs`;
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: getHeaders({
+      "Content-Type": "application/json",
+    }),
+    body: JSON.stringify({
+      tralbum_type: tralbumType,
+      tralbum_id: tralbumId,
+      count,
+    }),
+  });
+
+  if (!res.ok) return [];
+  const data: any = await res.json();
+  return Array.isArray(data?.results) ? data.results : [];
+}
+
+async function fetchFanCollection(fanId: number, count: number): Promise<any> {
+  const endpoint = "https://bandcamp.com/api/fancollection/1/collection_items";
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: getHeaders({
+      "Content-Type": "application/json",
+    }),
+    body: JSON.stringify({
+      fan_id: fanId,
+      older_than_token: "2145916799::t",
+      count,
+    }),
+  });
+
+  if (!res.ok) return null;
+  return await res.json();
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+
+  async function runWorker() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
+}
+
+function sampleArrayRandomly<T>(arr: T[], maxItems: number): T[] {
+  if (arr.length <= maxItems) return [...arr];
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, maxItems);
+}
+
+export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreResponse> {
+  const rawUrl = req.url?.trim();
+  if (!rawUrl) {
+    throw new Error("Please provide a Bandcamp track or album URL.");
+  }
+
+  let activeUrl = rawUrl;
+  let releasePage = await parseBandcampReleasePage(activeUrl);
+  const host = new URL(activeUrl).host;
+
+  let collectors = await fetchReleaseCollectors(
+    host,
+    releasePage.tralbumType,
+    releasePage.tralbumId,
+    500
+  );
+  let usedAlbumFallback = false;
+
+  // If a track has 0 supporters and belongs to an album, automatically try the parent album
+  if (collectors.length === 0 && releasePage.tralbumType === "t" && releasePage.albumUrl) {
+    try {
+      const albumPage = await parseBandcampReleasePage(releasePage.albumUrl);
+      const albumCollectors = await fetchReleaseCollectors(
+        new URL(releasePage.albumUrl).host,
+        albumPage.tralbumType,
+        albumPage.tralbumId,
+        500
+      );
+      if (albumCollectors.length > 0) {
+        releasePage = albumPage;
+        collectors = albumCollectors;
+        activeUrl = releasePage.albumUrl;
+        usedAlbumFallback = true;
+      }
+    } catch {
+      // Keep original result if fallback fails
+    }
+  }
+
+  if (collectors.length === 0) {
+    return {
+      seed: {
+        title: releasePage.title,
+        artist: releasePage.artist,
+        url: activeUrl,
+        artUrl: releasePage.artUrl,
+        tralbumType: releasePage.tralbumType,
+        tralbumId: releasePage.tralbumId,
+        totalSupportersFound: 0,
+        sampledSupportersCount: 0,
+        usedAlbumFallback,
+        tags: releasePage.tags,
+      },
+      releases: [],
+      mockMode: false,
+    };
+  }
+
+  const desiredFanCount = Math.max(1, Math.min(120, req.fanCount || 30));
+  const freshnessCount = Math.max(5, Math.min(250, req.freshnessCount || 30));
+  const supporterMode = req.supporterMode || "recent";
+
+  const selectedFans =
+    supporterMode === "recent"
+      ? collectors.slice(0, desiredFanCount)
+      : sampleArrayRandomly(collectors, desiredFanCount);
+
+  const fanCollections = await mapWithConcurrency(selectedFans, 8, async (fan) => {
+    try {
+      const data = await fetchFanCollection(fan.fan_id, freshnessCount);
+      return { fan, data };
+    } catch {
+      return { fan, data: null };
+    }
+  });
+
+  const releaseMap = new Map<string, DiscoveredRelease>();
+  const seedId = releasePage.tralbumId;
+
+  for (const { fan, data } of fanCollections) {
+    if (!data || !Array.isArray(data.items)) continue;
+    const tracklists: Record<string, any[]> = data.tracklists || {};
+
+    const fanBadge: SupporterBadge = {
+      fanId: fan.fan_id,
+      username: fan.username || `fan_${fan.fan_id}`,
+      name: fan.name || fan.username || "Supporter",
+      url: fan.url || `https://bandcamp.com/${fan.username || ""}`,
+    };
+
+    for (const item of data.items) {
+      const tralbumId = Number(item.tralbum_id || item.item_id);
+      if (!tralbumId || tralbumId === seedId) continue;
+      if (item.is_subscriber_only || Number(item.num_streamable_tracks) === 0) continue;
+
+      const tralbumType: "a" | "t" = item.tralbum_type === "t" || item.item_type === "track" ? "t" : "a";
+      const key = `${tralbumType}${tralbumId}`;
+
+      // Parse tracks from collection response's `tracklists` dictionary
+      const rawTracks = tracklists[key] || [];
+      const parsedTracks: TrackItem[] = [];
+      for (let i = 0; i < rawTracks.length; i++) {
+        const rt = rawTracks[i];
+        const streamUrl = rt?.file?.["mp3-128"];
+        if (!streamUrl) continue;
+        parsedTracks.push({
+          id: Number(rt.id || tralbumId),
+          title: String(rt.title || item.featured_track_title || item.item_title || "Untitled"),
+          artist: rt.artist || item.band_name || null,
+          trackNumber: Number(rt.track_number || item.featured_track_number || i + 1),
+          duration: Number(rt.duration || item.featured_track_duration || 0),
+          streamUrl,
+        });
+      }
+
+      // Skip releases without any streamable audio URL
+      if (parsedTracks.length === 0) continue;
+
+      const purchasedStr = item.purchased || item.added || item.updated || "";
+      const purchasedTs = purchasedStr ? Date.parse(purchasedStr) || 0 : 0;
+
+      const existing = releaseMap.get(key);
+      if (existing) {
+        if (!existing.sharedSupporters.some((s) => s.fanId === fanBadge.fanId)) {
+          existing.sharedSupporters.push(fanBadge);
+          existing.sharedSupportersCount = existing.sharedSupporters.length;
+        }
+        if (purchasedTs > existing.latestPurchaseTimestamp) {
+          existing.latestPurchaseTimestamp = purchasedTs;
+          existing.latestPurchaseDate = purchasedTs
+            ? new Date(purchasedTs).toISOString().slice(0, 10)
+            : existing.latestPurchaseDate;
+        }
+      } else {
+        const cached = detailsCache.get(key);
+        const artUrl =
+          item.item_art?.url ||
+          item.item_art_url ||
+          (item.item_art_id ? `https://f4.bcbits.com/img/a${item.item_art_id}_9.jpg` : "");
+        const thumbUrl =
+          item.item_art?.thumb_url ||
+          (item.item_art_id ? `https://f4.bcbits.com/img/a${item.item_art_id}_3.jpg` : artUrl);
+
+        releaseMap.set(key, {
+          key,
+          tralbumId,
+          tralbumType,
+          itemType: tralbumType === "a" ? "album" : "track",
+          title: String(item.item_title || "Untitled"),
+          artist: String(item.band_name || "Unknown Artist"),
+          bandUrl: String(item.band_url || ""),
+          label: item.label ? String(item.label) : null,
+          itemUrl: String(item.item_url || ""),
+          artUrl,
+          thumbUrl,
+          numStreamableTracks: cached?.numStreamableTracks || Number(item.num_streamable_tracks || 1),
+          alsoCollectedCount: Number(item.also_collected_count || 0),
+          sharedSupportersCount: 1,
+          sharedSupporters: [fanBadge],
+          latestPurchaseTimestamp: purchasedTs,
+          latestPurchaseDate: purchasedTs ? new Date(purchasedTs).toISOString().slice(0, 10) : "",
+          featuredTrack: parsedTracks[0],
+          tracks: cached && cached.tracks.length > 0 ? cached.tracks : parsedTracks,
+          tags: cached ? cached.tags : [],
+          detailsLoaded: Boolean(cached),
+        });
+      }
+    }
+  }
+
+  let releases = Array.from(releaseMap.values());
+  const sortOrder = req.sortOrder || "most_shared";
+
+  if (sortOrder === "most_shared") {
+    releases.sort(
+      (a, b) =>
+        b.sharedSupportersCount - a.sharedSupportersCount ||
+        b.alsoCollectedCount - a.alsoCollectedCount ||
+        b.latestPurchaseTimestamp - a.latestPurchaseTimestamp
+    );
+  } else if (sortOrder === "newest") {
+    releases.sort(
+      (a, b) =>
+        b.latestPurchaseTimestamp - a.latestPurchaseTimestamp ||
+        b.sharedSupportersCount - a.sharedSupportersCount
+    );
+  } else if (sortOrder === "random") {
+    releases = sampleArrayRandomly(releases, releases.length);
+  }
+
+  // Cap results at requested maxResults (default 80)
+  const maxResults = Math.max(10, Math.min(300, req.maxResults || 80));
+  releases = releases.slice(0, maxResults);
+
+  const seed: SeedInfo = {
+    title: releasePage.title,
+    artist: releasePage.artist,
+    url: activeUrl,
+    artUrl: releasePage.artUrl,
+    tralbumType: releasePage.tralbumType,
+    tralbumId: releasePage.tralbumId,
+    totalSupportersFound: collectors.length,
+    sampledSupportersCount: selectedFans.length,
+    usedAlbumFallback,
+    tags: releasePage.tags,
+  };
+
+  return {
+    seed,
+    releases,
+    mockMode: false,
+  };
+}
+
+export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<DetailsResponse> {
+  const items = Array.isArray(req.items) ? req.items.slice(0, 20) : [];
+  const details: Record<string, ReleaseDetails> = {};
+
+  await mapWithConcurrency(items, 5, async (item) => {
+    const cached = detailsCache.get(item.key);
+    if (cached) {
+      details[item.key] = cached;
+      return;
+    }
+
+    try {
+      const parsed = await parseBandcampReleasePage(item.itemUrl);
+      const entry: ReleaseDetails = {
+        key: item.key,
+        tags: parsed.tags,
+        tracks: parsed.tracks,
+        numStreamableTracks: parsed.tracks.length > 0 ? parsed.tracks.length : undefined,
+      };
+      cacheReleaseDetails(item.key, entry);
+      details[item.key] = entry;
+    } catch {
+      details[item.key] = {
+        key: item.key,
+        tags: [],
+        tracks: [],
+      };
+    }
+  });
+
+  return {
+    details,
+    mockMode: false,
+  };
+}
+
+export async function searchBandcampReleases(query: string): Promise<SearchResultItem[]> {
+  const q = query.trim();
+  if (!q) return [];
+
+  const searchUrl = `https://bandcamp.com/search?q=${encodeURIComponent(q)}`;
+  const res = await fetch(searchUrl, {
+    headers: getHeaders(),
+  });
+  if (!res.ok) return [];
+
+  const html = await res.text();
+  const results: SearchResultItem[] = [];
+
+  const itemRegex = /<li class="searchresult data-search"[\s\S]*?<\/li>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = itemRegex.exec(html)) !== null && results.length < 8) {
+    const block = match[0];
+    const typeMatch = block.match(/<div class="itemtype">\s*(ALBUM|TRACK)\s*<\/div>/i);
+    if (!typeMatch) continue;
+    const type: "a" | "t" = typeMatch[1].toUpperCase() === "ALBUM" ? "a" : "t";
+
+    const headingMatch = block.match(/<div class="heading">\s*<a href="([^"?]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!headingMatch) continue;
+
+    const url = headingMatch[1].trim();
+    const title = decodeHtmlEntities(headingMatch[2].replace(/<[^>]+>/g, "").trim());
+
+    const subheadMatch = block.match(/<div class="subhead">([\s\S]*?)<\/div>/i);
+    let artist = "";
+    if (subheadMatch) {
+      artist = decodeHtmlEntities(
+        subheadMatch[1]
+          .replace(/<[^>]+>/g, "")
+          .replace(/^\s*by\s+/i, "")
+          .trim()
+      );
+    }
+
+    const artMatch = block.match(/<img src="([^"]+)"/i);
+    const artUrl = artMatch ? artMatch[1] : "";
+
+    results.push({
+      type,
+      title,
+      artist: artist || "Unknown Artist",
+      url,
+      artUrl,
+      info: type === "a" ? "Album" : "Track",
+    });
+  }
+
+  return results;
+}

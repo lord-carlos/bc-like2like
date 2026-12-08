@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="darkreader-lock" />
+  <title>BC Like2Like — Bandcamp Co-Purchase Crate Digger</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-layout">
+    <!-- Top Header & Discovery Form -->
+    <header class="top-header">
+      <div class="brand-row">
+        <div class="brand-title">
+          <span class="brand-logo">◉</span>
+          <h1>BC Like2Like</h1>
+          <span class="brand-subtitle">Discover music bought by the same Bandcamp supporters</span>
+        </div>
+
+        <div class="header-actions">
+          <label class="mock-toggle" title="When enabled, all backend calls are 100% mocked offline with synthesized audio — zero requests to Bandcamp.">
+            <input type="checkbox" id="mock-mode-checkbox" />
+            <span class="mock-toggle-pill"></span>
+            <span class="mock-toggle-label">Test / Mock Mode</span>
+          </label>
+          <button type="button" id="load-mock-demo-btn" class="btn btn-ghost btn-sm" title="Immediately load offline mock results to test the UI, filters, and audio shortcuts">
+            Load Test Data
+          </button>
+          <button type="button" id="open-crate-btn" class="btn btn-ghost btn-sm" title="View marked releases (Press P while listening to mark)">
+            ★ Marked (<span id="crate-count">0</span>)
+          </button>
+          <button type="button" id="theme-toggle-btn" class="btn btn-ghost btn-sm" title="Switch theme (System / Dark / Light)">
+            ◐ Theme
+          </button>
+          <button type="button" id="shortcuts-help-btn" class="btn btn-ghost btn-sm">
+            ⌨ Shortcuts
+          </button>
+        </div>
+      </div>
+
+      <!-- Search / URL Input & Discovery Options -->
+      <form id="explore-form" class="explore-form">
+        <div class="url-input-group">
+          <div class="input-wrapper">
+            <input
+              type="text"
+              id="bc-url-input"
+              placeholder="Paste a Bandcamp track or album URL (or type artist/title to search)..."
+              value="https://tobagotracks.bandcamp.com/album/fantasias-for-lock-in"
+              autocomplete="off"
+            />
+            <div id="search-dropdown" class="search-dropdown hidden"></div>
+          </div>
+          <button type="button" id="toggle-options-btn" class="btn btn-ghost" title="Show or hide discovery options">
+            ⚙ Options ▸
+          </button>
+          <button type="submit" id="explore-submit-btn" class="btn btn-primary">
+            Explore Supporters
+          </button>
+        </div>
+
+        <div id="discovery-options-panel" class="discovery-options hidden">
+          <div class="option-group">
+            <label for="sort-order-select" title="How discovered releases are ordered">Order / Priority</label>
+            <select id="sort-order-select">
+              <option value="most_shared" selected>★ Most Shared (Common across buyers)</option>
+              <option value="newest">⚡ Fresh Purchases (Newest bought)</option>
+              <option value="random">🎲 Random Discovery (Shuffle pool)</option>
+            </select>
+          </div>
+
+          <div class="option-group">
+            <label for="supporter-mode-select" title="Which supporters of the seed track to sample">Who to Sample</label>
+            <select id="supporter-mode-select">
+              <option value="recent" selected>Recent Buyers (Latest supporters)</option>
+              <option value="random">Random Buyers (Across all supporters)</option>
+            </select>
+          </div>
+
+          <div class="option-group">
+            <label for="fan-count-select" title="How many supporter profiles to inspect">Supporters Checked</label>
+            <select id="fan-count-select">
+              <option value="15">Fast (15 buyers)</option>
+              <option value="30" selected>Balanced (30 buyers)</option>
+              <option value="60">Deep (60 buyers)</option>
+            </select>
+          </div>
+
+          <div class="option-group">
+            <label for="freshness-select" title="How far back into each buyer's purchase history to pull">Buyer History Depth (Freshness)</label>
+            <select id="freshness-select">
+              <option value="15">Ultra Fresh (Last 15 buys/fan)</option>
+              <option value="30" selected>Fresh (Last 30 buys/fan)</option>
+              <option value="75">Medium (Last 75 buys/fan)</option>
+              <option value="150">Deep Crate (Last 150 buys/fan)</option>
+            </select>
+          </div>
+
+          <div class="option-group">
+            <label for="max-results-select" title="Maximum number of discovered releases to pull and scrape">Max Results</label>
+            <select id="max-results-select">
+              <option value="40">40 releases</option>
+              <option value="80" selected>80 releases (Default)</option>
+              <option value="120">120 releases</option>
+              <option value="200">200 releases</option>
+            </select>
+          </div>
+        </div>
+      </form>
+    </header>
+
+    <!-- Status / Seed Banner -->
+    <section id="seed-banner" class="seed-banner hidden"></section>
+
+    <!-- Error / Loading state -->
+    <div id="status-message" class="status-message hidden"></div>
+
+    <!-- Filter Bar (Tags, Total Tracks, Search) -->
+    <section id="filter-section" class="filter-section hidden">
+      <div class="filter-summary-bar">
+        <button type="button" id="toggle-filters-btn" class="btn btn-ghost btn-sm">
+          ⫧ Filters &amp; Tags ▸
+        </button>
+        <span id="active-filters-summary" class="active-filters-summary"></span>
+        <div class="filter-stats">
+          <span id="visible-count-badge">0 releases</span>
+          <span id="tag-progress-badge" class="tag-progress-badge hidden">Loading tags...</span>
+          <button type="button" id="clear-filters-btn" class="btn btn-ghost btn-xs hidden">Reset Filters</button>
+        </div>
+      </div>
+
+      <div id="filter-collapsible-body" class="filter-collapsible-body hidden">
+        <div class="filter-top-row">
+          <div class="filter-group">
+            <span class="filter-label">Search Table:</span>
+            <input
+              type="text"
+              id="table-search-input"
+              class="filter-text-input"
+              placeholder="Filter by title, artist, label, or tag..."
+            />
+          </div>
+
+          <div class="filter-group">
+            <span class="filter-label">Total Tracks:</span>
+            <div class="track-preset-buttons" id="track-preset-buttons">
+              <button type="button" class="chip-btn active" data-preset="all">All</button>
+              <button type="button" class="chip-btn" data-preset="single">Singles (1)</button>
+              <button type="button" class="chip-btn" data-preset="ep">EPs (2–5)</button>
+              <button type="button" class="chip-btn" data-preset="album">Albums (6+)</button>
+            </div>
+            <div class="track-range-inputs">
+              <input type="number" id="min-tracks-input" min="1" max="999" placeholder="Min" title="Minimum total tracks" />
+              <span>–</span>
+              <input type="number" id="max-tracks-input" min="1" max="999" placeholder="Max" title="Maximum total tracks" />
+            </div>
+          </div>
+
+          <div class="filter-group">
+            <span class="filter-label">Min Shared Buyers:</span>
+            <select id="min-shared-select" class="filter-select-sm">
+              <option value="1" selected>1+ buyers</option>
+              <option value="2">2+ buyers</option>
+              <option value="3">3+ buyers</option>
+              <option value="5">5+ buyers</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Tag Filter Cloud -->
+        <div class="tag-bar-row">
+          <div class="tag-bar-header">
+            <span class="filter-label">Filter by Tags:</span>
+            <div class="tag-mode-switch">
+              <button type="button" id="tag-mode-or" class="mode-btn active" title="Show releases matching ANY selected tag">Match ANY</button>
+              <button type="button" id="tag-mode-and" class="mode-btn" title="Show releases matching ALL selected tags">Match ALL</button>
+            </div>
+          </div>
+          <div id="tag-cloud" class="tag-cloud">
+            <span class="muted-hint">Tags will appear here as releases load...</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Results Table -->
+    <main class="table-wrapper">
+      <table id="results-table" class="results-table hidden">
+        <thead>
+          <tr>
+            <th class="col-play">#</th>
+            <th class="col-mark" title="Mark release for Saved Crate (Shortcut: P)">★</th>
+            <th class="col-art">Cover</th>
+            <th class="col-title sortable" data-sort="title">Release / Active Track</th>
+            <th class="col-artist sortable" data-sort="artist">Artist &amp; Label</th>
+            <th class="col-shared sortable active-sort" data-sort="shared" title="How many supporters of your seed release also bought this">Shared Buyers ↓</th>
+            <th class="col-tracks sortable" data-sort="tracks" title="Total streamable tracks on the release">Tracks</th>
+            <th class="col-duration sortable" data-sort="duration">Length</th>
+            <th class="col-tags">Tags (click to filter)</th>
+            <th class="col-link">Link</th>
+          </tr>
+        </thead>
+        <tbody id="results-tbody"></tbody>
+      </table>
+    </main>
+
+    <!-- Shortcuts Modal / Drawer -->
+    <div id="shortcuts-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>Keyboard Shortcuts</h2>
+          <button type="button" id="close-shortcuts-btn" class="btn btn-ghost btn-sm">✕</button>
+        </div>
+        <div class="shortcuts-grid">
+          <div class="shortcut-item"><kbd>K</kbd> or <kbd>Space</kbd><span>Play / Pause current track</span></div>
+          <div class="shortcut-item"><kbd>L</kbd> or <kbd>→</kbd><span>Fast-forward <strong>+30s</strong></span></div>
+          <div class="shortcut-item"><kbd>J</kbd> or <kbd>←</kbd><span>Rewind <strong>-30s</strong></span></div>
+          <div class="shortcut-item"><kbd>;</kbd> or <kbd>↓</kbd><span>Next release in filtered table</span></div>
+          <div class="shortcut-item"><kbd>H</kbd> or <kbd>↑</kbd><span>Previous release in filtered table</span></div>
+          <div class="shortcut-item"><kbd>P</kbd><span>Mark / unmark current release into Saved Crate</span></div>
+          <div class="shortcut-item"><kbd>O</kbd><span>Open playing release on Bandcamp</span></div>
+          <div class="shortcut-item"><kbd>Shift</kbd> + <kbd>L</kbd> / <kbd>J</kbd><span>Skip <strong>+60s</strong> / <strong>-60s</strong></span></div>
+          <div class="shortcut-item"><kbd>M</kbd><span>Mute / Unmute audio</span></div>
+          <div class="shortcut-item"><kbd>/</kbd><span>Focus table filter search box</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Saved Crate Modal -->
+    <div id="crate-modal" class="modal-backdrop hidden">
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h2>★ Marked Crate (<span id="crate-modal-count">0</span>)</h2>
+          <div class="crate-header-actions">
+            <button type="button" id="crate-open-all-btn" class="btn btn-primary btn-sm">Open All in Tabs ↗</button>
+            <button type="button" id="crate-copy-btn" class="btn btn-ghost btn-sm">Copy URLs</button>
+            <button type="button" id="crate-clear-btn" class="btn btn-ghost btn-sm">Clear All</button>
+            <button type="button" id="close-crate-btn" class="btn btn-ghost btn-sm">✕</button>
+          </div>
+        </div>
+        <p class="crate-hint">
+          Press <kbd>P</kbd> while listening to mark or unmark the playing release. Note: If clicking "Open All in Tabs" only opens 1 tab the first time, allow pop-ups for this site in your browser's address bar.
+        </p>
+        <div id="crate-list" class="crate-list"></div>
+      </div>
+    </div>
+
+    <!-- Persistent Bottom Native Audio Player (Zero Bandcamp Iframes!) -->
+    <footer class="player-bar" id="player-bar">
+      <audio id="audio-element" preload="none"></audio>
+
+      <div class="player-now-playing">
+        <img id="player-art" class="player-art" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="" />
+        <div class="player-meta">
+          <div id="player-track-title" class="player-track-title">No track playing</div>
+          <div id="player-artist-release" class="player-artist-release">Select any row or press <kbd>Space</kbd> to start</div>
+        </div>
+      </div>
+
+      <div class="player-center">
+        <div class="player-controls">
+          <button type="button" id="player-prev-btn" class="ctrl-btn" title="Previous Track (H / ↑)">⏮</button>
+          <button type="button" id="player-back-btn" class="ctrl-btn ctrl-skip" title="Skip backward 30s (J / ←)">-30s</button>
+          <button type="button" id="player-play-btn" class="ctrl-btn ctrl-play" title="Play / Pause (K / Space)">▶</button>
+          <button type="button" id="player-fwd-btn" class="ctrl-btn ctrl-skip" title="Fast-forward 30s (L / →)">+30s</button>
+          <button type="button" id="player-next-btn" class="ctrl-btn" title="Next Track (; / ↓)">⏭</button>
+        </div>
+
+        <div class="player-timeline">
+          <span id="player-current-time" class="time-label">0:00</span>
+          <input type="range" id="player-seek-slider" class="seek-slider" min="0" max="100" value="0" step="0.1" />
+          <span id="player-total-time" class="time-label">0:00</span>
+        </div>
+      </div>
+
+      <div class="player-right">
+        <div class="shortcut-pills-hint">
+          <span><kbd>H</kbd> Prev</span>
+          <span><kbd>J</kbd> -30s</span>
+          <span><kbd>K</kbd> Pause</span>
+          <span><kbd>L</kbd> +30s</span>
+          <span><kbd>;</kbd> Next</span>
+          <span><kbd>P</kbd> Mark</span>
+        </div>
+        <div class="volume-control">
+          <button type="button" id="player-mute-btn" class="ctrl-btn" title="Mute / Unmute (M)">🔊</button>
+          <input type="range" id="player-volume-slider" class="volume-slider" min="0" max="1" step="0.02" value="0.9" />
+        </div>
+        <button type="button" id="player-mark-btn" class="btn btn-ghost btn-sm disabled" title="Mark / Unmark in Saved Crate (P)">
+          ☆ Mark
+        </button>
+        <a id="player-bc-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm disabled" title="Open on Bandcamp (O)">
+          Bandcamp ↗
+        </a>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
