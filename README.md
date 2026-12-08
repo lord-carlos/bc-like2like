@@ -44,7 +44,7 @@ PORT=3000 bun run start
 | **`K`** or **`Space`** | Play / Pause current track (or start first row in table) |
 | **`L`** or **`→`** | Fast-forward **+30s** |
 | **`J`** or **`←`** | Rewind **-30s** |
-| **`;`** or **`↓`** | Next track in filtered table |
+| **`;`** or **`↓`** | Next track in current album, then next release in filtered table |
 | **`H`** or **`↑`** | Previous track in filtered table |
 | **`P`** | Mark / unmark current release into Saved Crate |
 | **`Shift + L`** / **`Shift + J`** | Skip **+60s** / **-60s** |

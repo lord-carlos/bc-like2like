@@ -1105,6 +1105,18 @@ function playNextTrackInTable() {
     return;
   }
 
+  // If the current release is an album and it has another track, play that first
+  const currentRel = allReleases.find((r) => r.key === playingReleaseKey);
+  if (currentRel && currentRel.tracks.length > 1) {
+    const curTrackIdx = activeTrackIndexByRelease.get(currentRel.key) ?? 0;
+    if (curTrackIdx + 1 < currentRel.tracks.length) {
+      activeTrackIndexByRelease.set(currentRel.key, curTrackIdx + 1);
+      playReleaseByKey(currentRel.key, true);
+      return;
+    }
+  }
+
+  // Otherwise advance to the next row in the filtered table
   const currentIdx = filteredReleases.findIndex((r) => r.key === playingReleaseKey);
   const nextIdx = currentIdx === -1 || currentIdx + 1 >= filteredReleases.length ? 0 : currentIdx + 1;
   playReleaseByKey(filteredReleases[nextIdx].key, true);
@@ -1163,18 +1175,7 @@ audioEl.addEventListener("timeupdate", () => {
 });
 
 audioEl.addEventListener("ended", () => {
-  // If playing an album and there is a next track inside this album, play it next!
-  if (playingReleaseKey) {
-    const currentRel = allReleases.find((r) => r.key === playingReleaseKey);
-    if (currentRel && currentRel.tracks.length > 1) {
-      const curTrackIdx = activeTrackIndexByRelease.get(currentRel.key) ?? 0;
-      if (curTrackIdx + 1 < currentRel.tracks.length) {
-        activeTrackIndexByRelease.set(currentRel.key, curTrackIdx + 1);
-        playReleaseByKey(currentRel.key, true);
-        return;
-      }
-    }
-  }
+  // Same behaviour as the Next shortcut: continue within the album, then move to the next row
   playNextTrackInTable();
 });
 
