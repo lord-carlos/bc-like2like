@@ -92,8 +92,29 @@ let tableSortAsc = false;
 let detailsLoadGeneration = 0;
 
 // Search history: cached responses per search plus the active search core.
+const MAX_CACHED_SEARCH_RESULTS = 20;
 const searchResultCache = new Map<string, ExploreResponse>();
 let currentSearchCore: SearchCore | null = null;
+
+function getCachedSearchResult(key: string): ExploreResponse | undefined {
+  const cached = searchResultCache.get(key);
+  if (cached === undefined) return undefined;
+  // Refresh insertion order so the hottest searches survive eviction.
+  searchResultCache.delete(key);
+  searchResultCache.set(key, cached);
+  return cached;
+}
+
+function setCachedSearchResult(key: string, value: ExploreResponse) {
+  searchResultCache.delete(key);
+  searchResultCache.set(key, value);
+
+  while (searchResultCache.size > MAX_CACHED_SEARCH_RESULTS) {
+    const oldest = searchResultCache.keys().next().value;
+    if (oldest === undefined) break;
+    searchResultCache.delete(oldest);
+  }
+}
 
 // --- DOM Elements ---
 const mockCheckbox = document.getElementById("mock-mode-checkbox") as HTMLInputElement;
@@ -531,23 +552,49 @@ loadMockDemoBtn.addEventListener("click", () => {
 
 // --- Search Box Autocomplete (when typing non-URL text) ---
 let searchDebounceTimer: number | null = null;
+let searchAbortController: AbortController | null = null;
 
 urlInput.addEventListener("input", () => {
   const val = urlInput.value.trim();
-  if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
 
-  if (!val || val.startsWith("http://") || val.startsWith("https://") || val.includes(".bandcamp.com")) {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  searchAbortController?.abort();
+  searchAbortController = null;
+
+  if (
+    val.length < 2 ||
+    val.startsWith("http://") ||
+    val.startsWith("https://") ||
+    val.includes(".bandcamp.com")
+  ) {
     searchDropdown.classList.add("hidden");
     return;
   }
 
   searchDebounceTimer = window.setTimeout(async () => {
+    searchDebounceTimer = null;
+    const controller = new AbortController();
+    searchAbortController = controller;
+
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(val)}${isMockMode ? "&mock=1" : ""}`);
+      const res = await fetch(
+        `/api/search?q=${encodeURIComponent(val)}${isMockMode ? "&mock=1" : ""}`,
+        { signal: controller.signal }
+      );
       const data = await res.json();
+      if (controller.signal.aborted) return;
       renderSearchDropdown(data.results || []);
     } catch {
-      searchDropdown.classList.add("hidden");
+      if (!controller.signal.aborted) {
+        searchDropdown.classList.add("hidden");
+      }
+    } finally {
+      if (searchAbortController === controller) {
+        searchAbortController = null;
+      }
     }
   }, 280);
 });
@@ -652,7 +699,7 @@ async function runExplore(options: ExploreRunOptions = {}) {
     }
 
     const exploreData = data as ExploreResponse;
-    searchResultCache.set(searchCoreKey(core), exploreData);
+    setCachedSearchResult(searchCoreKey(core), exploreData);
 
     applyExploreResponse(core, exploreData, historyFilters);
 
@@ -725,7 +772,7 @@ function restoreSearch(core: SearchCore, filters: FiltersState) {
   const currentGen = detailsLoadGeneration;
   setExploreButtonIdle();
 
-  const cached = searchResultCache.get(searchCoreKey(core));
+  const cached = getCachedSearchResult(searchCoreKey(core));
   if (!cached) {
     void runExplore({ core, filters, fromHistory: true });
     return;
@@ -1550,7 +1597,10 @@ function updateCrateUI() {
     playerMarkBtn.classList.remove("btn-marked-active");
   }
 
-  renderCrateList();
+  // The crate list only needs to stay in sync while its modal is visible.
+  if (!crateModal.classList.contains("hidden")) {
+    renderCrateList();
+  }
 }
 
 function renderCrateList() {

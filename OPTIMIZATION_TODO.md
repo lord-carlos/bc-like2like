@@ -64,10 +64,10 @@ Suggested order: **1 → 2 → 3 → 4 → 5 → 6**. Each item is independent; 
 
 ## 5. Small hygiene wins
 
-- [ ] Cap the client-side `searchResultCache` at ~20 entries (LRU or simple insertion-order eviction).
-- [ ] In `updateCrateUI()`, only call `renderCrateList()` when the crate modal is open; render it when the modal opens.
-- [ ] Add an `AbortController` to autocomplete requests and abort the previous request when the input changes.
-- [ ] Require at least 2 characters before calling `/api/search`.
+- [x] Cap the client-side `searchResultCache` at ~20 entries (LRU or simple insertion-order eviction).
+- [x] In `updateCrateUI()`, only call `renderCrateList()` when the crate modal is open; render it when the modal opens.
+- [x] Add an `AbortController` to autocomplete requests and abort the previous request when the input changes.
+- [x] Require at least 2 characters before calling `/api/search`.
 
 **Done when:** long sessions don’t grow the client result cache unbounded, hidden crate DOM is not rebuilt on every play/mark, and autocomplete does not issue wasted requests.
 
