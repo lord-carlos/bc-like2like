@@ -1088,6 +1088,125 @@ function toggleTagFilter(tag: string) {
   applyUserFilterChange({ rebuildTagCloud: true });
 }
 
+function releaseRowHtml(rel: DiscoveredRelease): string {
+  const activeTrack = getActiveTrackForRelease(rel);
+  const isRowPlaying = playingReleaseKey === rel.key;
+  const isPaused = audioEl.paused;
+  const isExpanded = expandedAlbumKeys.has(rel.key);
+  const isMarked = markedCrate.has(rel.key);
+
+  const sharedClass =
+    rel.sharedSupportersCount >= 4
+      ? "high-overlap"
+      : rel.sharedSupportersCount >= 2
+      ? "med-overlap"
+      : "";
+
+  const supporterNamesTooltip = rel.sharedSupporters
+    .map((s) => s.name || s.username)
+    .join(", ");
+
+  const hasMultipleTracks = rel.numStreamableTracks > 1 || rel.tracks.length > 1;
+
+  const tagsHtml = !rel.detailsLoaded
+    ? `<span class="muted-hint">loading...</span>`
+    : rel.tags.length === 0
+    ? `<span class="muted-hint">—</span>`
+    : rel.tags
+        .slice(0, 6)
+        .map((t) => {
+          const sel = selectedTags.has(t) ? "selected" : "";
+          return `<span class="tag-pill ${sel}" data-row-tag="${escapeHtml(t)}">${escapeHtml(t)}</span>`;
+        })
+        .join("");
+
+  return `
+    <tr class="release-row ${isRowPlaying ? "playing" : ""} ${isExpanded ? "expanded" : ""}" data-key="${escapeHtml(rel.key)}">
+      <td class="col-play">
+        <button type="button" class="row-play-btn" data-play-key="${escapeHtml(rel.key)}" title="Play / Pause (K)">
+          ${isRowPlaying && !isPaused ? "⏸" : "▶"}
+        </button>
+      </td>
+      <td class="col-mark">
+        <button type="button" class="row-mark-btn ${isMarked ? "marked" : ""}" data-mark-key="${escapeHtml(rel.key)}" title="Mark / Unmark in Saved Crate (P)">
+          ${isMarked ? "★" : "☆"}
+        </button>
+      </td>
+      <td class="col-art">
+        <img class="row-art" src="${escapeHtml(safeImageUrl(rel.thumbUrl || rel.artUrl))}" alt="" loading="lazy" />
+      </td>
+      <td class="col-title">
+        <div class="release-title-line">
+          <span>${escapeHtml(rel.title)}</span>
+          <span class="type-badge">${rel.itemType === "album" ? "Album" : "Track"}</span>
+        </div>
+        <div class="active-track-sub">
+          <span>♪ ${escapeHtml(activeTrack?.title || rel.title)}</span>
+          ${
+            hasMultipleTracks
+              ? `<button type="button" class="expand-tracks-btn" data-expand-key="${escapeHtml(rel.key)}" title="View and switch between all tracks on this album">
+                  ${isExpanded ? "▾ Hide tracks" : `▸ ${rel.numStreamableTracks} tracks`}
+                </button>`
+              : ""
+          }
+        </div>
+      </td>
+      <td class="col-artist">
+        <div class="artist-name">${escapeHtml(rel.artist)}</div>
+        ${rel.label ? `<div class="label-name">${escapeHtml(rel.label)}</div>` : ""}
+      </td>
+      <td class="col-shared">
+        <span class="shared-badge ${sharedClass}" title="Bought by: ${escapeHtml(supporterNamesTooltip)}">
+          ★ ${rel.sharedSupportersCount} ${rel.sharedSupportersCount === 1 ? "buyer" : "buyers"}
+        </span>
+      </td>
+      <td class="col-tracks">
+        <span class="tracks-count-pill">${rel.numStreamableTracks}<span class="tracks-word"> ${rel.numStreamableTracks === 1 ? "track" : "tracks"}</span></span>
+      </td>
+      <td class="col-duration">
+        ${formatDuration(activeTrack?.duration || 0)}
+      </td>
+      <td class="col-tags">
+        <div class="row-tags">${tagsHtml}</div>
+      </td>
+      <td class="col-link">
+        <a href="${escapeHtml(safeLinkUrl(rel.itemUrl))}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">
+          BC ↗
+        </a>
+      </td>
+    </tr>
+  `;
+}
+
+function albumDrawerRowHtml(rel: DiscoveredRelease): string {
+  const currentIdx = activeTrackIndexByRelease.get(rel.key) ?? 0;
+  const isRowPlaying = playingReleaseKey === rel.key;
+  const trackButtonsHtml = rel.tracks
+    .map((t, idx) => {
+      const isSubActive = idx === currentIdx && isRowPlaying;
+      return `<button type="button" class="subtrack-btn ${isSubActive ? "active-subtrack" : ""}" data-subtrack-key="${escapeHtml(rel.key)}" data-subtrack-idx="${idx}">
+        <span>${t.trackNumber}. ${escapeHtml(t.title)}</span>
+        <span style="opacity:0.65;">(${formatDuration(t.duration)})</span>
+      </button>`;
+    })
+    .join("");
+
+  return `
+    <tr class="album-tracks-drawer-row" data-drawer-key="${escapeHtml(rel.key)}">
+      <td colspan="10">
+        <div class="album-tracklist">
+          ${trackButtonsHtml}
+          ${
+            !rel.detailsLoaded && rel.tracks.length < rel.numStreamableTracks
+              ? `<span class="muted-hint" style="align-self:center;">Loading full album tracklist...</span>`
+              : ""
+          }
+        </div>
+      </td>
+    </tr>
+  `;
+}
+
 function renderTableRows() {
   if (filteredReleases.length === 0) {
     resultsTbody.innerHTML = `
@@ -1100,127 +1219,106 @@ function renderTableRows() {
     return;
   }
 
-  const rowsHtml: string[] = [];
+  resultsTbody.innerHTML = filteredReleases
+    .map(
+      (rel) =>
+        releaseRowHtml(rel) +
+        (expandedAlbumKeys.has(rel.key) ? albumDrawerRowHtml(rel) : "")
+    )
+    .join("");
+}
 
-  filteredReleases.forEach((rel, rowIdx) => {
-    const activeTrack = getActiveTrackForRelease(rel);
-    const isRowPlaying = playingReleaseKey === rel.key;
-    const isPaused = audioEl.paused;
-    const isExpanded = expandedAlbumKeys.has(rel.key);
-    const isMarked = markedCrate.has(rel.key);
+// --- Targeted row updates for playback, marking, and drawers ---
+function releaseRowElement(key: string): HTMLTableRowElement | null {
+  return resultsTbody.querySelector<HTMLTableRowElement>(
+    `.release-row[data-key="${CSS.escape(key)}"]`
+  );
+}
 
-    const sharedClass =
-      rel.sharedSupportersCount >= 4
-        ? "high-overlap"
-        : rel.sharedSupportersCount >= 2
-        ? "med-overlap"
-        : "";
+function drawerRowElement(key: string): HTMLTableRowElement | null {
+  return resultsTbody.querySelector<HTMLTableRowElement>(
+    `.album-tracks-drawer-row[data-drawer-key="${CSS.escape(key)}"]`
+  );
+}
 
-    const supporterNamesTooltip = rel.sharedSupporters
-      .map((s) => s.name || s.username)
-      .join(", ");
+function updateDrawerActiveState(rel: DiscoveredRelease) {
+  const drawer = drawerRowElement(rel.key);
+  if (!drawer) return;
 
-    const hasMultipleTracks = rel.numStreamableTracks > 1 || rel.tracks.length > 1;
-
-    const tagsHtml = !rel.detailsLoaded
-      ? `<span class="muted-hint">loading...</span>`
-      : rel.tags.length === 0
-      ? `<span class="muted-hint">—</span>`
-      : rel.tags
-          .slice(0, 6)
-          .map((t) => {
-            const sel = selectedTags.has(t) ? "selected" : "";
-            return `<span class="tag-pill ${sel}" data-row-tag="${escapeHtml(t)}">${escapeHtml(t)}</span>`;
-          })
-          .join("");
-
-    rowsHtml.push(`
-      <tr class="release-row ${isRowPlaying ? "playing" : ""} ${isExpanded ? "expanded" : ""}" data-key="${escapeHtml(rel.key)}">
-        <td class="col-play">
-          <button type="button" class="row-play-btn" data-play-key="${escapeHtml(rel.key)}" title="Play / Pause (K)">
-            ${isRowPlaying && !isPaused ? "⏸" : "▶"}
-          </button>
-        </td>
-        <td class="col-mark">
-          <button type="button" class="row-mark-btn ${isMarked ? "marked" : ""}" data-mark-key="${escapeHtml(rel.key)}" title="Mark / Unmark in Saved Crate (P)">
-            ${isMarked ? "★" : "☆"}
-          </button>
-        </td>
-        <td class="col-art">
-          <img class="row-art" src="${escapeHtml(safeImageUrl(rel.thumbUrl || rel.artUrl))}" alt="" loading="lazy" />
-        </td>
-        <td class="col-title">
-          <div class="release-title-line">
-            <span>${escapeHtml(rel.title)}</span>
-            <span class="type-badge">${rel.itemType === "album" ? "Album" : "Track"}</span>
-          </div>
-          <div class="active-track-sub">
-            <span>♪ ${escapeHtml(activeTrack?.title || rel.title)}</span>
-            ${
-              hasMultipleTracks
-                ? `<button type="button" class="expand-tracks-btn" data-expand-key="${escapeHtml(rel.key)}" title="View and switch between all tracks on this album">
-                    ${isExpanded ? "▾ Hide tracks" : `▸ ${rel.numStreamableTracks} tracks`}
-                  </button>`
-                : ""
-            }
-          </div>
-        </td>
-        <td class="col-artist">
-          <div class="artist-name">${escapeHtml(rel.artist)}</div>
-          ${rel.label ? `<div class="label-name">${escapeHtml(rel.label)}</div>` : ""}
-        </td>
-        <td class="col-shared">
-          <span class="shared-badge ${sharedClass}" title="Bought by: ${escapeHtml(supporterNamesTooltip)}">
-            ★ ${rel.sharedSupportersCount} ${rel.sharedSupportersCount === 1 ? "buyer" : "buyers"}
-          </span>
-        </td>
-        <td class="col-tracks">
-          <span class="tracks-count-pill">${rel.numStreamableTracks}<span class="tracks-word"> ${rel.numStreamableTracks === 1 ? "track" : "tracks"}</span></span>
-        </td>
-        <td class="col-duration">
-          ${formatDuration(activeTrack?.duration || 0)}
-        </td>
-        <td class="col-tags">
-          <div class="row-tags">${tagsHtml}</div>
-        </td>
-        <td class="col-link">
-          <a href="${escapeHtml(safeLinkUrl(rel.itemUrl))}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">
-            BC ↗
-          </a>
-        </td>
-      </tr>
-    `);
-
-    if (isExpanded) {
-      const currentIdx = activeTrackIndexByRelease.get(rel.key) ?? 0;
-      const trackButtonsHtml = rel.tracks
-        .map((t, idx) => {
-          const isSubActive = idx === currentIdx && isRowPlaying;
-          return `<button type="button" class="subtrack-btn ${isSubActive ? "active-subtrack" : ""}" data-subtrack-key="${escapeHtml(rel.key)}" data-subtrack-idx="${idx}">
-            <span>${t.trackNumber}. ${escapeHtml(t.title)}</span>
-            <span style="opacity:0.65;">(${formatDuration(t.duration)})</span>
-          </button>`;
-        })
-        .join("");
-
-      rowsHtml.push(`
-        <tr class="album-tracks-drawer-row">
-          <td colspan="10">
-            <div class="album-tracklist">
-              ${trackButtonsHtml}
-              ${
-                !rel.detailsLoaded && rel.tracks.length < rel.numStreamableTracks
-                  ? `<span class="muted-hint" style="align-self:center;">Loading full album tracklist...</span>`
-                  : ""
-              }
-            </div>
-          </td>
-        </tr>
-      `);
-    }
+  const currentIdx = activeTrackIndexByRelease.get(rel.key) ?? 0;
+  const isRowPlaying = playingReleaseKey === rel.key;
+  drawer.querySelectorAll<HTMLElement>("[data-subtrack-idx]").forEach((btn) => {
+    const idx = Number(btn.dataset.subtrackIdx);
+    btn.classList.toggle("active-subtrack", isRowPlaying && idx === currentIdx);
   });
+}
 
-  resultsTbody.innerHTML = rowsHtml.join("");
+function updateRowPlaybackState(rel: DiscoveredRelease) {
+  const row = releaseRowElement(rel.key);
+  if (!row) return;
+
+  const isRowPlaying = playingReleaseKey === rel.key;
+  row.classList.toggle("playing", isRowPlaying);
+
+  const playBtn = row.querySelector<HTMLButtonElement>(".row-play-btn");
+  if (playBtn) {
+    playBtn.textContent = isRowPlaying && !audioEl.paused ? "⏸" : "▶";
+  }
+
+  const activeTrack = getActiveTrackForRelease(rel);
+  const subtitle = row.querySelector<HTMLElement>(".active-track-sub > span");
+  if (subtitle) {
+    subtitle.textContent = `♪ ${activeTrack?.title || rel.title}`;
+  }
+
+  const durationCell = row.querySelector<HTMLElement>(".col-duration");
+  if (durationCell) {
+    durationCell.textContent = formatDuration(activeTrack?.duration || 0);
+  }
+
+  updateDrawerActiveState(rel);
+}
+
+function updateRowMarkedState(key: string) {
+  const row = releaseRowElement(key);
+  if (!row) return;
+
+  const isMarked = markedCrate.has(key);
+  const markBtn = row.querySelector<HTMLButtonElement>(".row-mark-btn");
+  if (markBtn) {
+    markBtn.classList.toggle("marked", isMarked);
+    markBtn.textContent = isMarked ? "★" : "☆";
+  }
+}
+
+function updateRowExpandedState(rel: DiscoveredRelease) {
+  const row = releaseRowElement(rel.key);
+  if (!row) return;
+
+  const isExpanded = expandedAlbumKeys.has(rel.key);
+  row.classList.toggle("expanded", isExpanded);
+
+  const expandBtn = row.querySelector<HTMLButtonElement>(".expand-tracks-btn");
+  if (expandBtn) {
+    expandBtn.textContent = isExpanded
+      ? "▾ Hide tracks"
+      : `▸ ${rel.numStreamableTracks} tracks`;
+  }
+
+  const existingDrawer = drawerRowElement(rel.key);
+  if (isExpanded) {
+    if (!existingDrawer) {
+      row.insertAdjacentHTML("afterend", albumDrawerRowHtml(rel));
+    }
+  } else if (existingDrawer) {
+    existingDrawer.remove();
+  }
+}
+
+function updateCurrentPlaybackRow() {
+  if (!playingReleaseKey) return;
+  const rel = allReleases.find((r) => r.key === playingReleaseKey);
+  if (rel) updateRowPlaybackState(rel);
 }
 
 // --- Table Event Delegation ---
@@ -1254,9 +1352,12 @@ resultsTbody.addEventListener("click", (e) => {
     e.stopPropagation();
     const key = expandBtn.dataset.expandKey;
     if (key) {
-      if (expandedAlbumKeys.has(key)) expandedAlbumKeys.delete(key);
-      else expandedAlbumKeys.add(key);
-      renderTableRows();
+      const rel = allReleases.find((r) => r.key === key);
+      if (rel) {
+        if (expandedAlbumKeys.has(key)) expandedAlbumKeys.delete(key);
+        else expandedAlbumKeys.add(key);
+        updateRowExpandedState(rel);
+      }
     }
     return;
   }
@@ -1430,7 +1531,7 @@ function toggleMarkReleaseByKey(key: string) {
   }
   saveCrateToStorage();
   updateCrateUI();
-  renderTableRows();
+  updateRowMarkedState(key);
 }
 
 function updateCrateUI() {
@@ -1492,21 +1593,28 @@ function playReleaseByKey(key: string, forceReload = false) {
   const streamUrl = track ? safeMediaUrl(track.streamUrl) : "";
   if (!track || !streamUrl) return;
 
-  // Automatically fold out the "X tracks" drawer when playing an album with multiple tracks
-  if (rel.numStreamableTracks > 1 || rel.tracks.length > 1) {
-    expandedAlbumKeys.add(rel.key);
-  }
-
   const isSameTrack = playingReleaseKey === key && playingTrackId === track.id;
   if (isSameTrack && !forceReload) {
     togglePlayPause();
     return;
   }
 
+  const previousReleaseKey = playingReleaseKey;
+
   // Stop any previous track immediately and load the new stream
   audioEl.pause();
   playingReleaseKey = rel.key;
   playingTrackId = track.id;
+
+  // Automatically fold out the "X tracks" drawer when playing an album with
+  // multiple tracks, inserting only that release's drawer row.
+  if (
+    (rel.numStreamableTracks > 1 || rel.tracks.length > 1) &&
+    !expandedAlbumKeys.has(rel.key)
+  ) {
+    expandedAlbumKeys.add(rel.key);
+    updateRowExpandedState(rel);
+  }
 
   audioEl.src = streamUrl;
   audioEl.currentTime = 0;
@@ -1526,7 +1634,12 @@ function playReleaseByKey(key: string, forceReload = false) {
   playerBcLink.classList.remove("disabled");
 
   updateCrateUI();
-  renderTableRows();
+
+  if (previousReleaseKey && previousReleaseKey !== rel.key) {
+    const previousRel = allReleases.find((r) => r.key === previousReleaseKey);
+    if (previousRel) updateRowPlaybackState(previousRel);
+  }
+  updateRowPlaybackState(rel);
   scrollPlayingRowIntoView();
 }
 
@@ -1603,12 +1716,12 @@ function scrollPlayingRowIntoView() {
 // Audio Element Events
 audioEl.addEventListener("play", () => {
   playerPlayBtn.textContent = "⏸";
-  renderTableRows();
+  updateCurrentPlaybackRow();
 });
 
 audioEl.addEventListener("pause", () => {
   playerPlayBtn.textContent = "▶";
-  renderTableRows();
+  updateCurrentPlaybackRow();
 });
 
 audioEl.addEventListener("timeupdate", () => {
@@ -1780,7 +1893,9 @@ crateClearBtn.addEventListener("click", () => {
   markedCrate.clear();
   saveCrateToStorage();
   updateCrateUI();
-  renderTableRows();
+  for (const rel of allReleases) {
+    updateRowMarkedState(rel.key);
+  }
 });
 
 shortcutsHelpBtn.addEventListener("click", () => {

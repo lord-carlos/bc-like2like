@@ -52,11 +52,11 @@ Suggested order: **1 → 2 → 3 → 4 → 5 → 6**. Each item is independent; 
 
 **Why:** `renderTableRows()` rebuilds every row on play/pause, mark/unmark, and expand/collapse. With 80–200 rows plus drawers, this is the largest remaining DOM cost.
 
-- [ ] Update only the affected row when playback starts/stops or the active track changes.
-- [ ] Update only the star state for mark/unmark instead of re-rendering the table.
-- [ ] Insert/remove only the affected drawer row for expand/collapse.
-- [ ] Keep `scrollPlayingRowIntoView()` working after targeted updates.
-- [ ] Preserve the existing behavior where playing a multi-track release auto-expands its drawer.
+- [x] Update only the affected row when playback starts/stops or the active track changes.
+- [x] Update only the star state for mark/unmark instead of re-rendering the table.
+- [x] Insert/remove only the affected drawer row for expand/collapse.
+- [x] Keep `scrollPlayingRowIntoView()` working after targeted updates.
+- [x] Preserve the existing behavior where playing a multi-track release auto-expands its drawer.
 
 **Done when:** play/pause and marking rows do not rebuild the entire `#results-tbody`.
 
