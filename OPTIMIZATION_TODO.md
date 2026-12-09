@@ -106,6 +106,6 @@ Also manually verify with a large result set:
 
 - [ ] Search with ~120 or 200 max results.
 - [ ] Confirm tags/tracklists finish loading with fewer network requests.
-- [ ] Confirm play/pause, mark/unmark, and expand/collapse still work after targeted row updates.
-- [ ] Confirm Back/Forward still restores results and filters.
-- [ ] Confirm repeat page loads return cached/compressed static assets.
+- [x] Confirm play/pause, mark/unmark, and expand/collapse still work after targeted row updates.
+- [x] Confirm Back/Forward still restores results and filters.
+- [x] Confirm repeat page loads return cached/compressed static assets.
