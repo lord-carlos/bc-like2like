@@ -474,7 +474,11 @@ export function buildMockSearchResults(query: string): SearchResultItem[] {
  * Generates a valid, seekable PCM WAV buffer in-memory with a pleasant ambient chord + rhythmic pulse
  * so that playing, pausing, and skipping +30s/-15s work natively in the browser without external internet calls.
  */
-export function generateMockWavAudio(durationSec = 45, baseFreq = 130.81, tempoBpm = 120): Uint8Array {
+export function generateMockWavAudio(
+  durationSec = 45,
+  baseFreq = 130.81,
+  tempoBpm = 120
+): Uint8Array<ArrayBuffer> {
   const sampleRate = 8000; // 8kHz mono 16-bit PCM = only ~720KB for 45 seconds!
   const clampedDur = Math.max(10, Math.min(120, durationSec));
   const numSamples = Math.floor(sampleRate * clampedDur);

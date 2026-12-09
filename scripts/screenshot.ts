@@ -42,7 +42,7 @@ function parseArgs(): CliOptions {
 
   let outDir = defaultTemp;
   let viewports: ("desktop" | "mobile")[] = ["desktop", "mobile"];
-  let scenarios: string[] = ["default", "filters", "crate", "results"];
+  let scenarios: string[] = ["default", "filters", "crate", "results", "history"];
   let port = 3456;
   let url: string | undefined;
   let seed: string | undefined;
@@ -61,7 +61,7 @@ function parseArgs(): CliOptions {
       }
     } else if (arg === "--scenario" && args[i + 1]) {
       const val = args[++i];
-      scenarios = val === "all" ? ["default", "filters", "crate", "results"] : val.split(",");
+      scenarios = val === "all" ? ["default", "filters", "crate", "results", "history"] : val.split(",");
     } else if (arg === "--port" && args[i + 1]) {
       port = Number(args[++i]) || 3456;
     } else if (arg === "--url" && args[i + 1]) {
@@ -232,6 +232,33 @@ async function waitForResults(cdp: CDPClient, timeoutMs: number): Promise<void> 
   throw new Error("Timeout waiting for results rows");
 }
 
+async function waitForSearch(cdp: CDPClient, token: string, timeoutMs: number): Promise<void> {
+  await waitForCondition(
+    cdp,
+    `location.search.includes(${JSON.stringify(token)}) &&
+      (document.getElementById("bc-url-input")?.value || "").includes(${JSON.stringify(token)}) &&
+      document.querySelectorAll("#results-tbody .release-row").length > 0`,
+    timeoutMs,
+    `search containing "${token}" to render`
+  );
+}
+
+async function waitForDetails(cdp: CDPClient, timeoutMs: number): Promise<void> {
+  await waitForCondition(
+    cdp,
+    `(() => {
+      const rows = document.querySelectorAll("#results-tbody .release-row");
+      if (rows.length === 0) return false;
+      const badge = document.getElementById("tag-progress-badge");
+      if (!badge || !badge.classList.contains("hidden")) return false;
+      return !Array.from(document.querySelectorAll("#results-tbody .col-tags .muted-hint"))
+        .some((el) => (el.textContent || "").trim() === "loading...");
+    })()`,
+    timeoutMs,
+    "release details to finish loading"
+  );
+}
+
 async function captureScreenshot(cdp: CDPClient, outDir: string, name: string): Promise<string> {
   // Wait for artwork that is currently in the viewport to finish loading
   // (ignoring lazy images below the fold), but never fail the capture over an image.
@@ -369,19 +396,7 @@ async function main() {
 
       // Wait for rows to render, then for progressive tags/tracklists to finish loading
       await waitForResults(cdp, liveMode ? 300000 : 15000);
-      await waitForCondition(
-        cdp,
-        `(() => {
-          const rows = document.querySelectorAll("#results-tbody .release-row");
-          if (rows.length === 0) return false;
-          const badge = document.getElementById("tag-progress-badge");
-          if (!badge || !badge.classList.contains("hidden")) return false;
-          return !Array.from(document.querySelectorAll("#results-tbody .col-tags .muted-hint"))
-            .some((el) => (el.textContent || "").trim() === "loading...");
-        })()`,
-        liveMode ? 600000 : 30000,
-        "release details to finish loading"
-      );
+      await waitForDetails(cdp, liveMode ? 600000 : 30000);
 
       // Seed 2 marked items & expand discovery options + play row 1 so the UI state is rich and matches real usage
       await evaluateJs(
@@ -512,6 +527,191 @@ async function main() {
         );
         await Bun.sleep(200);
         savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-results`));
+      }
+
+      if (opts.scenarios.includes("history")) {
+        const firstUrl = "https://history-check.bandcamp.com/album/first-search";
+        const secondUrl = "https://history-check.bandcamp.com/album/second-search";
+
+        // Reset filters and scroll so both screenshots are directly comparable.
+        await evaluateJs(
+          cdp,
+          `(() => {
+            const resetBtn = document.getElementById("clear-filters-btn");
+            if (resetBtn && !resetBtn.classList.contains("hidden")) resetBtn.click();
+            window.scrollTo(0, 0);
+          })()`
+        );
+
+        // Search 1: fast sampling, most-shared order.
+        await evaluateJs(
+          cdp,
+          `(() => {
+            document.getElementById("bc-url-input").value = ${JSON.stringify(firstUrl)};
+            document.getElementById("sort-order-select").value = "most_shared";
+            document.getElementById("fan-count-select").value = "15";
+            document.getElementById("freshness-select").value = "30";
+            document.getElementById("max-results-select").value = "80";
+            document.getElementById("explore-form").requestSubmit();
+          })()`
+        );
+        await waitForSearch(cdp, "first-search", 30000);
+        await waitForDetails(cdp, 30000);
+
+        const firstState = await evaluateJs<{ firstRow: string; seed: string; search: string }>(
+          cdp,
+          `(() => ({
+            firstRow: (document.querySelector("#results-tbody .release-row .col-title .release-title-line span")?.textContent || "").trim(),
+            seed: (document.getElementById("seed-banner")?.textContent || "").replace(/\\s+/g, " ").trim(),
+            search: location.search,
+          }))()`
+        );
+        await evaluateJs(cdp, `window.scrollTo(0, 0)`);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-history-first`));
+
+        if (!firstState.search.includes("first-search") || !firstState.seed.includes("Sampled 15")) {
+          throw new Error(`First search did not render as expected: ${firstState.search}`);
+        }
+
+        // Add a tag filter so History Back also has to restore filter state.
+        const tagFilter = await evaluateJs<{ tag: string; chips: number; firstRow: string }>(
+          cdp,
+          `(() => {
+            const pill = document.querySelector("#tag-cloud .tag-pill");
+            if (!pill) return { tag: "", chips: 0, firstRow: "" };
+            pill.click();
+            const chip = document.querySelector(".active-filter-chip[data-filter-kind='tag']");
+            return {
+              tag: (chip?.dataset.filterValue || ""),
+              chips: chip ? 1 : 0,
+              firstRow: (document.querySelector("#results-tbody .release-row .col-title .release-title-line span")?.textContent || "").trim(),
+            };
+          })()`
+        );
+        if (!tagFilter.tag || tagFilter.chips !== 1) {
+          throw new Error("Could not apply a tag filter before testing history");
+        }
+
+        // Search 2: deeper sampling, newest-first order.
+        await evaluateJs(
+          cdp,
+          `(() => {
+            document.getElementById("bc-url-input").value = ${JSON.stringify(secondUrl)};
+            document.getElementById("sort-order-select").value = "newest";
+            document.getElementById("fan-count-select").value = "60";
+            document.getElementById("explore-form").requestSubmit();
+          })()`
+        );
+        await waitForSearch(cdp, "second-search", 30000);
+        await waitForDetails(cdp, 30000);
+        await evaluateJs(cdp, `window.scrollTo(0, 0)`);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-history-second`));
+
+        // Back must restore search 1's rows, options, seed banner, and filters.
+        await evaluateJs(cdp, `history.back()`);
+        await waitForSearch(cdp, "first-search", 30000);
+
+        const backState = await evaluateJs<{
+          firstRow: string;
+          seed: string;
+          search: string;
+          buyers: string;
+          tag: string;
+          tagSelected: boolean;
+        }>(
+          cdp,
+          `(() => {
+            const chip = document.querySelector(".active-filter-chip[data-filter-kind='tag']");
+            const selectedPill = document.querySelector("#tag-cloud .tag-pill.selected");
+            return {
+              firstRow: (document.querySelector("#results-tbody .release-row .col-title .release-title-line span")?.textContent || "").trim(),
+              seed: (document.getElementById("seed-banner")?.textContent || "").replace(/\\s+/g, " ").trim(),
+              search: location.search,
+              buyers: document.getElementById("fan-count-select").value,
+              tag: (chip?.dataset.filterValue || ""),
+              tagSelected: Boolean(selectedPill && selectedPill.dataset.tag === (chip?.dataset.filterValue || "")),
+            };
+          })()`
+        );
+
+        if (backState.firstRow !== tagFilter.firstRow) {
+          throw new Error(
+            `History Back did not restore the first search rows: "${backState.firstRow}" !== "${tagFilter.firstRow}"`
+          );
+        }
+        if (!backState.search.includes("first-search") || backState.buyers !== "15") {
+          throw new Error(
+            `History Back did not restore the first search options: ${backState.search} (buyers=${backState.buyers})`
+          );
+        }
+        if (!backState.seed.includes("Sampled 15")) {
+          throw new Error(`History Back did not restore the first seed banner: ${backState.seed}`);
+        }
+        if (backState.tag !== tagFilter.tag || !backState.tagSelected) {
+          throw new Error(
+            `History Back did not restore the first search tag filter: "${backState.tag}" (selected=${backState.tagSelected})`
+          );
+        }
+
+        await evaluateJs(cdp, `window.scrollTo(0, 0)`);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-history-back`));
+
+        // Forward must restore search 2 again.
+        await evaluateJs(cdp, `history.forward()`);
+        await waitForSearch(cdp, "second-search", 30000);
+
+        const forwardState = await evaluateJs<{ buyers: string; search: string; tags: number }>(
+          cdp,
+          `(() => ({
+            buyers: document.getElementById("fan-count-select").value,
+            search: location.search,
+            tags: document.querySelectorAll(".active-filter-chip[data-filter-kind='tag']").length,
+          }))()`
+        );
+        if (!forwardState.search.includes("second-search") || forwardState.buyers !== "60") {
+          throw new Error(
+            `History Forward did not restore the second search: ${forwardState.search} (buyers=${forwardState.buyers})`
+          );
+        }
+        if (forwardState.tags !== 0) {
+          throw new Error("History Forward unexpectedly kept the first search's tag filter");
+        }
+
+        await evaluateJs(cdp, `window.scrollTo(0, 0)`);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-history-forward`));
+
+        // Reloading search 2's URL should re-run it from scratch and lose the
+        // in-session-only filters (they are not encoded in the URL).
+        const reloadUrl = await evaluateJs<string>(cdp, `location.href`);
+        await cdp.send("Page.navigate", { url: reloadUrl });
+        await waitForCondition(
+          cdp,
+          `document.readyState === "complete" && document.documentElement.dataset.appReady === "true"`,
+          30000,
+          "the app to finish booting after reload"
+        );
+        await waitForSearch(cdp, "second-search", 30000);
+        await waitForDetails(cdp, 30000);
+
+        const reloadState = await evaluateJs<{ buyers: string; search: string; tags: number }>(
+          cdp,
+          `(() => ({
+            buyers: document.getElementById("fan-count-select").value,
+            search: location.search,
+            tags: document.querySelectorAll(".active-filter-chip[data-filter-kind='tag']").length,
+          }))()`
+        );
+        if (!reloadState.search.includes("second-search") || reloadState.buyers !== "60") {
+          throw new Error(
+            `Reload did not restore the second search: ${reloadState.search} (buyers=${reloadState.buyers})`
+          );
+        }
+        if (reloadState.tags !== 0) {
+          throw new Error("Reload unexpectedly restored in-session tag filters");
+        }
+
+        await evaluateJs(cdp, `window.scrollTo(0, 0)`);
+        savedFiles.push(await captureScreenshot(cdp, opts.outDir, `${vp}-history-reload`));
       }
     }
 

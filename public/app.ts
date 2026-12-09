@@ -9,6 +9,19 @@ import type {
   SupporterSampleMode,
   TrackItem,
 } from "../src/types";
+import {
+  DEFAULT_FILTERS,
+  normalizeFilters,
+  normalizeSearchCore,
+  sameSearchCore,
+  searchCoreFromParams,
+  searchCoreKey,
+  searchCoreToParams,
+  type FiltersState,
+  type HistoryState,
+  type SearchCore,
+  type TableSortColumn,
+} from "../src/searchState";
 
 // --- Application State ---
 let allReleases: DiscoveredRelease[] = [];
@@ -72,12 +85,15 @@ let minTracksFilter: number | null = null;
 let maxTracksFilter: number | null = null;
 let minSharedBuyers = 1;
 
-type TableSortColumn = "shared" | "title" | "artist" | "tracks" | "duration";
 let tableSortCol: TableSortColumn = "shared";
 let tableSortAsc = false;
 
 // Progressive background details cancellation token
 let detailsLoadGeneration = 0;
+
+// Search history: cached responses per search plus the active search core.
+const searchResultCache = new Map<string, ExploreResponse>();
+let currentSearchCore: SearchCore | null = null;
 
 // --- DOM Elements ---
 const mockCheckbox = document.getElementById("mock-mode-checkbox") as HTMLInputElement;
@@ -151,6 +167,155 @@ const playerMuteBtn = document.getElementById("player-mute-btn") as HTMLButtonEl
 const playerVolumeSlider = document.getElementById("player-volume-slider") as HTMLInputElement;
 const playerMarkBtn = document.getElementById("player-mark-btn") as HTMLButtonElement;
 const playerBcLink = document.getElementById("player-bc-link") as HTMLAnchorElement;
+
+// --- Search History Helpers (browser Back / Forward) ---
+function readSearchCoreFromForm(): SearchCore {
+  return normalizeSearchCore({
+    url: urlInput.value.trim(),
+    sortOrder: sortOrderSelect.value as SortOrder,
+    supporterMode: supporterModeSelect.value as SupporterSampleMode,
+    fanCount: Number(fanCountSelect.value),
+    freshnessCount: Number(freshnessSelect.value),
+    maxResults: Number(maxResultsSelect.value),
+    mock: isMockMode,
+  });
+}
+
+function applySearchCoreToForm(core: SearchCore) {
+  const normalized = normalizeSearchCore(core);
+  urlInput.value = normalized.url;
+  sortOrderSelect.value = normalized.sortOrder;
+  supporterModeSelect.value = normalized.supporterMode;
+  fanCountSelect.value = String(normalized.fanCount);
+  freshnessSelect.value = String(normalized.freshnessCount);
+  maxResultsSelect.value = String(normalized.maxResults);
+  isMockMode = normalized.mock;
+  mockCheckbox.checked = isMockMode;
+}
+
+function readFiltersFromDom(): FiltersState {
+  return normalizeFilters({
+    query: searchQueryText,
+    tags: Array.from(selectedTags),
+    tagMode: tagMatchMode,
+    minTracks: minTracksFilter,
+    maxTracks: maxTracksFilter,
+    minSharedBuyers,
+    sortCol: tableSortCol,
+    sortAsc: tableSortAsc,
+  });
+}
+
+function syncTrackPresetButtons() {
+  const preset =
+    minTracksFilter === null && maxTracksFilter === null
+      ? "all"
+      : minTracksFilter === 1 && maxTracksFilter === 1
+      ? "single"
+      : minTracksFilter === 2 && maxTracksFilter === 5
+      ? "ep"
+      : minTracksFilter === 6 && maxTracksFilter === null
+      ? "album"
+      : null;
+
+  trackPresetButtons.querySelectorAll(".chip-btn").forEach((btn) => {
+    btn.classList.toggle(
+      "active",
+      preset !== null && (btn as HTMLElement).dataset.preset === preset
+    );
+  });
+}
+
+function syncSortIndicators() {
+  document.querySelectorAll("th.sortable").forEach((el) => {
+    const isActive = (el as HTMLElement).dataset.sort === tableSortCol;
+    el.classList.toggle("active-sort", isActive);
+    const baseText = (el.textContent || "").replace(/[↑↓]\s*$/, "").trim();
+    el.textContent = isActive ? `${baseText} ${tableSortAsc ? "↑" : "↓"}` : baseText;
+  });
+}
+
+function applyFiltersState(filters: FiltersState) {
+  const normalized = normalizeFilters(filters);
+
+  searchQueryText = normalized.query;
+  tableSearchInput.value = normalized.query;
+
+  selectedTags.clear();
+  for (const tag of normalized.tags) selectedTags.add(tag);
+
+  tagMatchMode = normalized.tagMode;
+  tagModeOrBtn.classList.toggle("active", tagMatchMode === "OR");
+  tagModeAndBtn.classList.toggle("active", tagMatchMode === "AND");
+
+  minTracksFilter = normalized.minTracks;
+  maxTracksFilter = normalized.maxTracks;
+  minTracksInput.value = minTracksFilter !== null ? String(minTracksFilter) : "";
+  maxTracksInput.value = maxTracksFilter !== null ? String(maxTracksFilter) : "";
+
+  minSharedBuyers = normalized.minSharedBuyers;
+  minSharedSelect.value = String(minSharedBuyers);
+
+  tableSortCol = normalized.sortCol;
+  tableSortAsc = normalized.sortAsc;
+
+  syncTrackPresetButtons();
+  syncSortIndicators();
+}
+
+function buildHistoryUrl(core: SearchCore): string {
+  const query = searchCoreToParams(core).toString();
+  return `${window.location.pathname}${query ? `?${query}` : ""}`;
+}
+
+function getHistorySearchCore(): SearchCore | null {
+  const state = history.state as HistoryState | null;
+  if (!state || typeof state !== "object" || !state.bcSearch) return null;
+  return normalizeSearchCore(state.bcSearch);
+}
+
+function writeSearchHistory(
+  core: SearchCore,
+  filters: FiltersState,
+  mode: "push" | "replace"
+) {
+  const state: HistoryState = {
+    bcSearch: normalizeSearchCore(core),
+    filters: normalizeFilters(filters),
+  };
+  const url = buildHistoryUrl(core);
+
+  if (mode === "push") {
+    history.pushState(state, "", url);
+  } else {
+    history.replaceState(state, "", url);
+  }
+}
+
+function commitSearchHistory(core: SearchCore, filters: FiltersState) {
+  const existing = getHistorySearchCore();
+
+  if (existing && !sameSearchCore(existing, core)) {
+    writeSearchHistory(core, filters, "push");
+  } else {
+    // The first search replaces the empty page so Back still leaves the site.
+    writeSearchHistory(core, filters, "replace");
+  }
+}
+
+function persistFiltersToHistory() {
+  if (!currentSearchCore) return;
+
+  const existing = getHistorySearchCore();
+  if (!existing || !sameSearchCore(existing, currentSearchCore)) return;
+
+  writeSearchHistory(currentSearchCore, readFiltersFromDom(), "replace");
+}
+
+function setExploreButtonIdle() {
+  exploreSubmitBtn.disabled = false;
+  exploreSubmitBtn.textContent = "Explore Supporters";
+}
 
 // --- Utility Functions ---
 function formatDuration(seconds: number): string {
@@ -316,8 +481,25 @@ async function initApp() {
   mockCheckbox.checked = isMockMode;
   document.documentElement.dataset.appReady = "true";
 
+  // Restore a shared/bookmarked search from the query string.
+  let initialCore = searchCoreFromParams(urlParams);
+  if (initialCore) {
+    // A server-wide mock mode wins over whatever the URL says.
+    initialCore = normalizeSearchCore({ ...initialCore, mock: isMockMode });
+    if (!initialCore.url) initialCore = null;
+  }
+
+  if (initialCore) {
+    applySearchCoreToForm(initialCore);
+    void runExplore({ core: initialCore });
+    return;
+  }
+
+  // Dev convenience: load the offline demo dataset, but don't add a history entry
+  // for it. The first real search will replace the initial page entry.
   if (isMockMode) {
-    runExplore();
+    const mockCore = normalizeSearchCore({ ...readSearchCoreFromForm(), mock: true });
+    void runExplore({ core: mockCore, recordHistory: false });
   }
 }
 
@@ -419,9 +601,18 @@ exploreForm.addEventListener("submit", (e) => {
   runExplore();
 });
 
-async function runExplore() {
-  const inputUrl = urlInput.value.trim();
-  if (!inputUrl && !isMockMode) {
+interface ExploreRunOptions {
+  core?: SearchCore;
+  filters?: FiltersState | null;
+  fromHistory?: boolean;
+  recordHistory?: boolean;
+}
+
+async function runExplore(options: ExploreRunOptions = {}) {
+  const core = normalizeSearchCore(options.core ?? readSearchCoreFromForm());
+  const historyFilters = options.filters ? normalizeFilters(options.filters) : null;
+
+  if (!core.url && !core.mock) {
     showStatus("Please paste a Bandcamp track or album URL.", true);
     return;
   }
@@ -432,19 +623,19 @@ async function runExplore() {
   exploreSubmitBtn.disabled = true;
   exploreSubmitBtn.textContent = "Exploring...";
   showStatus(
-    isMockMode
+    core.mock
       ? "Loading offline mock dataset..."
       : "Fetching supporters and scanning their collections..."
   );
 
   const reqBody: ExploreRequest = {
-    url: inputUrl,
-    sortOrder: sortOrderSelect.value as SortOrder,
-    supporterMode: supporterModeSelect.value as SupporterSampleMode,
-    fanCount: Number(fanCountSelect.value),
-    freshnessCount: Number(freshnessSelect.value),
-    maxResults: Number(maxResultsSelect?.value || 80),
-    mock: isMockMode,
+    url: core.url,
+    sortOrder: core.sortOrder,
+    supporterMode: core.supporterMode,
+    fanCount: core.fanCount,
+    freshnessCount: core.freshnessCount,
+    maxResults: core.maxResults,
+    mock: core.mock,
   };
 
   try {
@@ -455,48 +646,134 @@ async function runExplore() {
     });
 
     const data = await res.json();
+    if (currentGen !== detailsLoadGeneration) return;
     if (!res.ok || data.error) {
       throw new Error(data.error || "Failed to explore release");
     }
 
     const exploreData = data as ExploreResponse;
-    currentSeed = exploreData.seed;
-    allReleases = exploreData.releases || [];
+    searchResultCache.set(searchCoreKey(core), exploreData);
 
-    // Reset per-search view state
-    activeTrackIndexByRelease.clear();
-    expandedAlbumKeys.clear();
-    selectedTags.clear();
-    tableSortCol = reqBody.sortOrder === "newest" ? "shared" : "shared";
-    tableSortAsc = false;
+    applyExploreResponse(core, exploreData, historyFilters);
 
-    renderSeedBanner(exploreData);
-
-    if (allReleases.length === 0) {
-      showStatus(
-        "No streamable co-purchases found for this release (or it has 0 public supporters). Try another release!",
-        false
-      );
-      filterSection.classList.add("hidden");
-      resultsTable.classList.add("hidden");
-      return;
+    if (options.recordHistory !== false && !options.fromHistory) {
+      commitSearchHistory(core, readFiltersFromDom());
     }
 
-    hideStatus();
-    filterSection.classList.remove("hidden");
-    resultsTable.classList.remove("hidden");
-
-    applyFiltersAndRender();
-
     // Launch progressive tag & album tracklist loading in batches
-    loadProgressiveDetails(currentGen);
+    if (allReleases.length > 0) {
+      loadProgressiveDetails(currentGen);
+    }
   } catch (err: any) {
+    if (currentGen !== detailsLoadGeneration) return;
+    // Keep filter persistence pointed at the search that is still on screen.
+    currentSearchCore = getHistorySearchCore();
     showStatus(err?.message || "An error occurred while contacting Bandcamp.", true);
   } finally {
-    exploreSubmitBtn.disabled = false;
-    exploreSubmitBtn.textContent = "Explore Supporters";
+    if (currentGen === detailsLoadGeneration) {
+      setExploreButtonIdle();
+    }
   }
 }
+
+function applyExploreResponse(
+  core: SearchCore,
+  data: ExploreResponse,
+  filters: FiltersState | null
+) {
+  currentSearchCore = normalizeSearchCore(core);
+  currentSeed = data.seed;
+  allReleases = data.releases || [];
+
+  activeTrackIndexByRelease.clear();
+  expandedAlbumKeys.clear();
+
+  if (filters) {
+    applyFiltersState(filters);
+  } else {
+    // Preserve existing behaviour for a brand-new search: clear tag filters and
+    // reset the table sort, but keep the other filter controls as they are.
+    selectedTags.clear();
+    tableSortCol = "shared";
+    tableSortAsc = false;
+    syncSortIndicators();
+  }
+
+  renderSeedBanner(data);
+
+  if (allReleases.length === 0) {
+    showStatus(
+      "No streamable co-purchases found for this release (or it has 0 public supporters). Try another release!",
+      false
+    );
+    filterSection.classList.add("hidden");
+    resultsTable.classList.add("hidden");
+    tagProgressBadge.classList.add("hidden");
+    return;
+  }
+
+  hideStatus();
+  filterSection.classList.remove("hidden");
+  resultsTable.classList.remove("hidden");
+
+  applyFiltersAndRender();
+}
+
+function restoreSearch(core: SearchCore, filters: FiltersState) {
+  detailsLoadGeneration++;
+  const currentGen = detailsLoadGeneration;
+  setExploreButtonIdle();
+
+  const cached = searchResultCache.get(searchCoreKey(core));
+  if (!cached) {
+    void runExplore({ core, filters, fromHistory: true });
+    return;
+  }
+
+  applyExploreResponse(core, cached, filters);
+
+  if (allReleases.some((rel) => !rel.detailsLoaded)) {
+    loadProgressiveDetails(currentGen);
+  } else {
+    tagProgressBadge.classList.add("hidden");
+  }
+}
+
+function resetToEmptyState() {
+  detailsLoadGeneration++;
+  currentSearchCore = null;
+  currentSeed = null;
+  allReleases = [];
+  filteredReleases = [];
+  activeTrackIndexByRelease.clear();
+  expandedAlbumKeys.clear();
+
+  exploreForm.reset();
+  applyFiltersState(DEFAULT_FILTERS);
+
+  hideStatus();
+  seedBanner.classList.add("hidden");
+  seedBanner.innerHTML = "";
+  filterSection.classList.add("hidden");
+  resultsTable.classList.add("hidden");
+  resultsTbody.innerHTML = "";
+  tagProgressBadge.classList.add("hidden");
+  searchDropdown.classList.add("hidden");
+  setExploreButtonIdle();
+}
+
+window.addEventListener("popstate", (event) => {
+  const state = event.state as HistoryState | null;
+  const core = state && state.bcSearch ? normalizeSearchCore(state.bcSearch) : null;
+
+  if (!core) {
+    resetToEmptyState();
+    return;
+  }
+
+  applySearchCoreToForm(core);
+  restoreSearch(core, normalizeFilters(state ? state.filters : DEFAULT_FILTERS));
+});
 
 function renderSeedBanner(data: ExploreResponse) {
   const s = data.seed;
@@ -661,6 +938,10 @@ function applyFiltersAndRender() {
 
   renderTagCloud();
   renderTableRows();
+
+  // Keep the current history entry's filter snapshot up to date without adding
+  // extra Back/Forward stops for every filter tweak.
+  persistFiltersToHistory();
 }
 
 function activeFilterChipHtml(kind: string, value: string, label: string): string {
@@ -946,16 +1227,7 @@ document.querySelectorAll("th.sortable").forEach((th) => {
       tableSortAsc = col === "title" || col === "artist";
     }
 
-    document.querySelectorAll("th.sortable").forEach((el) => {
-      el.classList.remove("active-sort");
-      const baseText = (el.textContent || "").replace(/[↑↓]\s*$/, "").trim();
-      el.textContent = baseText;
-    });
-
-    th.classList.add("active-sort");
-    const baseText = (th.textContent || "").replace(/[↑↓]\s*$/, "").trim();
-    th.textContent = `${baseText} ${tableSortAsc ? "↑" : "↓"}`;
-
+    syncSortIndicators();
     applyFiltersAndRender();
   });
 });

@@ -8,6 +8,7 @@
     "dev": "bun --watch run src/server.ts --dev",
     "mock": "bun run src/server.ts --mock",
     "dev:mock": "bun --watch run src/server.ts --dev --mock",
+    "test": "bun test",
     "screenshot": "bun run scripts/screenshot.ts"
   },
   "dependencies": {},
