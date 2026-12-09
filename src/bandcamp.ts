@@ -767,7 +767,7 @@ export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<Det
   const items = Array.isArray(req.items) ? req.items.slice(0, 20) : [];
   const details: Record<string, ReleaseDetails> = Object.create(null);
 
-  await mapWithConcurrency(items, 5, async (item) => {
+  await mapWithConcurrency(items, 8, async (item) => {
     if (!item || typeof item !== "object") return;
 
     // Never trust a client-supplied cache key: require the canonical "a<id>"/"t<id>"

@@ -806,7 +806,7 @@ async function loadProgressiveDetails(gen: number) {
     return;
   }
 
-  const batchSize = 8;
+  const batchSize = 20;
   let loadedCount = allReleases.length - pending.length;
   tagProgressBadge.classList.remove("hidden");
   tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})...`;
@@ -845,7 +845,11 @@ async function loadProgressiveDetails(gen: number) {
         }
 
         tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})...`;
-        applyFiltersAndRender();
+        // Render intermediate batches so tags appear progressively. The final
+        // batch is rendered once after the loop instead of twice.
+        if (i + batchSize < pending.length) {
+          applyFiltersAndRender();
+        }
       }
     } catch {
       // Ignore single batch error and continue
