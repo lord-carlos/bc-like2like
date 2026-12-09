@@ -202,3 +202,146 @@ describe("cached API endpoints", () => {
     expect(searchCalls(state.calls)).toHaveLength(1);
   });
 });
+
+describe("rate limiting", () => {
+  test("rejects explore requests over the per-IP limit with Retry-After", async () => {
+    for (let i = 0; i < 10; i++) {
+      const res = await handleRequest(
+        postJson("/api/explore", exploreBody(1)),
+        stubServer,
+        false
+      );
+      expect(res.status).toBe(200);
+    }
+
+    const limited = await handleRequest(
+      postJson("/api/explore", exploreBody(1)),
+      stubServer,
+      false
+    );
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect((await limited.json()).error).toContain("Too many explore requests");
+  });
+
+  test("keys limits by the last X-Forwarded-For hop", async () => {
+    const searchRequest = (lastHop: string) =>
+      new Request("http://localhost/api/search?q=dub&mock=1", {
+        headers: { "X-Forwarded-For": `198.51.100.1, ${lastHop}` },
+      });
+
+    for (let i = 0; i < 60; i++) {
+      const res = await handleRequest(searchRequest("203.0.113.7"), stubServer, false);
+      expect(res.status).toBe(200);
+    }
+
+    const limited = await handleRequest(searchRequest("203.0.113.7"), stubServer, false);
+    expect(limited.status).toBe(429);
+
+    // A different final hop gets its own bucket.
+    const otherClient = await handleRequest(searchRequest("203.0.113.8"), stubServer, false);
+    expect(otherClient.status).toBe(200);
+  });
+});
+
+describe("server routes", () => {
+  test("reports the default mock mode from /api/config", async () => {
+    const enabled = await handleRequest(
+      new Request("http://localhost/api/config"),
+      stubServer,
+      true
+    );
+    expect(enabled.status).toBe(200);
+    expect(await enabled.json()).toEqual({ defaultMockMode: true });
+
+    const disabled = await handleRequest(
+      new Request("http://localhost/api/config"),
+      stubServer,
+      false
+    );
+    expect(await disabled.json()).toEqual({ defaultMockMode: false });
+  });
+
+  test("serves mock search results without calling Bandcamp", async () => {
+    const res = await handleRequest(
+      new Request("http://localhost/api/search?q=dub&mock=1"),
+      stubServer,
+      false
+    );
+    expect(res.status).toBe(200);
+
+    const data = await res.json();
+    expect(data.mockMode).toBe(true);
+    expect(data.results.length).toBeGreaterThan(0);
+    expect(searchCalls(state.calls)).toHaveLength(0);
+  });
+
+  test("returns 404 for unknown routes and wrong methods", async () => {
+    const notFound = await handleRequest(
+      new Request("http://localhost/nope"),
+      stubServer,
+      false
+    );
+    expect(notFound.status).toBe(404);
+
+    const wrongMethod = await handleRequest(
+      new Request("http://localhost/api/config", { method: "POST" }),
+      stubServer,
+      false
+    );
+    expect(wrongMethod.status).toBe(404);
+  });
+
+  test("varies on Accept-Encoding without gzipping small responses", async () => {
+    const res = await handleRequest(
+      new Request("http://localhost/api/config", {
+        headers: { "Accept-Encoding": "gzip" },
+      }),
+      stubServer,
+      false
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Vary")).toContain("Accept-Encoding");
+    expect(res.headers.get("Content-Encoding")).toBeNull();
+  });
+
+  test("serves a full mock WAV and honors byte ranges", async () => {
+    const full = await handleRequest(
+      new Request("http://localhost/api/mock-audio?dur=10"),
+      stubServer,
+      false
+    );
+    expect(full.status).toBe(200);
+    expect(full.headers.get("Content-Type")).toBe("audio/wav");
+    expect(full.headers.get("Accept-Ranges")).toBe("bytes");
+
+    const fullBytes = new Uint8Array(await full.arrayBuffer());
+    const riff = String.fromCharCode(...fullBytes.subarray(0, 4));
+    expect(riff).toBe("RIFF");
+    expect(full.headers.get("Content-Length")).toBe(String(fullBytes.byteLength));
+
+    const partial = await handleRequest(
+      new Request("http://localhost/api/mock-audio?dur=10", {
+        headers: { Range: "bytes=0-99" },
+      }),
+      stubServer,
+      false
+    );
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("Content-Range")).toBe(
+      `bytes 0-99/${fullBytes.byteLength}`
+    );
+    expect(partial.headers.get("Content-Length")).toBe("100");
+    expect((await partial.arrayBuffer()).byteLength).toBe(100);
+
+    // A range starting past the end falls back to the full response.
+    const unsatisfiable = await handleRequest(
+      new Request("http://localhost/api/mock-audio?dur=10", {
+        headers: { Range: "bytes=99999999-" },
+      }),
+      stubServer,
+      false
+    );
+    expect(unsatisfiable.status).toBe(200);
+  });
+});
