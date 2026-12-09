@@ -125,6 +125,62 @@ describe("cached API endpoints", () => {
     );
   });
 
+  test("styles.css returns an ETag and 304 for a matching If-None-Match", async () => {
+    const first = await handleRequest(
+      new Request("http://localhost/styles.css"),
+      stubServer,
+      false
+    );
+    expect(first.status).toBe(200);
+    expect(first.headers.get("Cache-Control")).toBe("no-cache");
+    const etag = first.headers.get("ETag");
+    expect(etag).toBeTruthy();
+
+    const second = await handleRequest(
+      new Request("http://localhost/styles.css", {
+        headers: { "If-None-Match": etag! },
+      }),
+      stubServer,
+      false
+    );
+    expect(second.status).toBe(304);
+    expect(second.headers.get("ETag")).toBe(etag);
+  });
+
+  test("app.js returns an ETag and 304 for a matching If-None-Match", async () => {
+    const first = await handleRequest(new Request("http://localhost/app.js"), stubServer, false);
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("ETag");
+    expect(etag).toBeTruthy();
+
+    const second = await handleRequest(
+      new Request("http://localhost/app.js", {
+        headers: { "If-None-Match": `W/${etag}` },
+      }),
+      stubServer,
+      false
+    );
+    expect(second.status).toBe(304);
+    expect(second.headers.get("ETag")).toBe(etag);
+  });
+
+  test("gzip-compresses static assets when the client accepts it", async () => {
+    const res = await handleRequest(
+      new Request("http://localhost/styles.css", {
+        headers: { "Accept-Encoding": "gzip, br" },
+      }),
+      stubServer,
+      false
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Encoding")).toBe("gzip");
+    expect(res.headers.get("Vary")).toContain("Accept-Encoding");
+
+    const compressed = new Uint8Array(await res.arrayBuffer());
+    const text = new TextDecoder().decode(Bun.gunzipSync(compressed));
+    expect(text).toContain(":root");
+  });
+
   test("repeated /api/search requests hit the search cache", async () => {
     const first = await handleRequest(
       new Request("http://localhost/api/search?q=dub"),

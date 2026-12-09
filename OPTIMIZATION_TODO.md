@@ -37,12 +37,12 @@ Suggested order: **1 → 2 → 3 → 4 → 5 → 6**. Each item is independent; 
 
 **Why:** `/app.js` is ~30 KB minified and `styles.css` is ~32 KB, both served with `no-cache` and no ETag. Repeat visits re-download ~62 KB. Explore JSON responses can also be hundreds of KB to over 1 MB.
 
-- [ ] Add a Traefik compression middleware in `docker-compose.yml`:
+- [x] Add a Traefik compression middleware in `docker-compose.yml`:
   - `traefik.http.middlewares.bc-like2like-compress.compress=true`
   - attach it to the router via `traefik.http.routers.bc-like2like.middlewares`
-- [ ] Add ETag support for `/app.js` and `/styles.css` in `src/server.ts`, returning `304 Not Modified` on a matching `If-None-Match`.
-- [ ] Keep `Cache-Control: no-cache` for assets that can change; use the ETag for revalidation.
-- [ ] If running without Traefik, consider gzip for large JSON responses and static assets (with `Vary: Accept-Encoding`).
+- [x] Add ETag support for `/app.js` and `/styles.css` in `src/server.ts`, returning `304 Not Modified` on a matching `If-None-Match`.
+- [x] Keep `Cache-Control: no-cache` for assets that can change; use the ETag for revalidation.
+- [x] If running without Traefik, consider gzip for large JSON responses and static assets (with `Vary: Accept-Encoding`).
 
 **Done when:** repeat page loads return `304` for unchanged JS/CSS, and compressed responses are served when the client advertises gzip/br support.
 

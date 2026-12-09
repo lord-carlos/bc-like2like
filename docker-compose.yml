@@ -16,6 +16,8 @@ services:
       - "traefik.http.routers.bc-like2like.tls.certresolver=${TRAEFIK_CERTRESOLVER}"
       - "traefik.http.routers.bc-like2like.tls.domains[0].main=${TRAEFIK_BASEDOMAIN}"
       - "traefik.http.routers.bc-like2like.tls.domains[0].sans=*.${TRAEFIK_BASEDOMAIN}"
+      - "traefik.http.routers.bc-like2like.middlewares=bc-like2like-compress"
+      - "traefik.http.middlewares.bc-like2like-compress.compress=true"
       - "traefik.http.services.bc-like2like.loadbalancer.server.port=8080"
     networks:
       - traefik-net

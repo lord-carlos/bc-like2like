@@ -136,6 +136,80 @@ function secure(res: Response): Response {
   return res;
 }
 
+const COMPRESS_MIN_BYTES = 1024;
+
+function makeEtag(content: string | Uint8Array): string {
+  const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  return `"${Bun.hash(bytes).toString(36)}-${bytes.byteLength.toString(36)}"`;
+}
+
+function ifNoneMatchSatisfied(req: Request, etag: string): boolean {
+  const header = req.headers.get("if-none-match");
+  if (!header) return false;
+  return header.split(",").some((raw) => {
+    const candidate = raw.trim();
+    return candidate === "*" || candidate === etag || candidate === `W/${etag}`;
+  });
+}
+
+function staticResponse(
+  req: Request,
+  content: string,
+  contentType: string
+): Response {
+  const etag = makeEtag(content);
+  const headers: Record<string, string> = {
+    "Content-Type": contentType,
+    "Cache-Control": "no-cache",
+    ETag: etag,
+  };
+
+  if (ifNoneMatchSatisfied(req, etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+
+  return new Response(content, { headers });
+}
+
+function appendVary(current: string | null, value: string): string {
+  const existing = (current || "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!existing.some((part) => part.toLowerCase() === value.toLowerCase())) {
+    existing.push(value);
+  }
+  return existing.join(", ");
+}
+
+/**
+ * Compress text/JSON responses with gzip when the client advertises support.
+ * Traefik handles this in production too, but doing it at the origin keeps
+ * direct/local deployments from shipping uncompressed payloads.
+ */
+async function maybeCompress(req: Request, res: Response): Promise<Response> {
+  if (res.status !== 200) return res;
+  if (res.headers.has("content-encoding")) return res;
+
+  const acceptEncoding = (req.headers.get("accept-encoding") || "").toLowerCase();
+  if (!acceptEncoding.includes("gzip")) return res;
+
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  if (!/^(text\/|application\/(json|javascript|xml))/.test(contentType)) return res;
+
+  const body = new Uint8Array(await res.arrayBuffer());
+  const headers = new Headers(res.headers);
+  headers.set("Vary", appendVary(res.headers.get("vary"), "Accept-Encoding"));
+
+  if (body.byteLength < COMPRESS_MIN_BYTES) {
+    return new Response(body, { status: res.status, headers });
+  }
+
+  headers.set("Content-Encoding", "gzip");
+  headers.delete("Content-Length");
+  return new Response(Bun.gzipSync(body), { status: res.status, headers });
+}
+
 function jsonResponse(
   data: unknown,
   status = 200,
@@ -172,10 +246,10 @@ export function resetRateLimitsForTests(): void {
   rateBuckets.clear();
 }
 
-export async function handleRequest(
+async function routeRequest(
   req: Request,
   server: RequestServer,
-  mockMode = envMockFlag
+  mockMode: boolean
 ): Promise<Response> {
   const url = new URL(req.url);
   const pathname = url.pathname;
@@ -336,22 +410,12 @@ export async function handleRequest(
     }
 
     const js = await getFrontendJs();
-    return new Response(js, {
-      headers: {
-        "Content-Type": "application/javascript; charset=utf-8",
-        "Cache-Control": "no-cache",
-      },
-    });
+    return staticResponse(req, js, "application/javascript; charset=utf-8");
   }
 
   if (pathname === "/styles.css") {
-    const file = Bun.file(join(PUBLIC_DIR, "styles.css"));
-    return new Response(file, {
-      headers: {
-        "Content-Type": "text/css; charset=utf-8",
-        "Cache-Control": "no-cache",
-      },
-    });
+    const css = await Bun.file(join(PUBLIC_DIR, "styles.css")).text();
+    return staticResponse(req, css, "text/css; charset=utf-8");
   }
 
   if (pathname === "/" || pathname === "/index.html") {
@@ -365,6 +429,14 @@ export async function handleRequest(
   }
 
   return new Response("Not Found", { status: 404 });
+}
+
+export async function handleRequest(
+  req: Request,
+  server: RequestServer,
+  mockMode = envMockFlag
+): Promise<Response> {
+  return maybeCompress(req, await routeRequest(req, server, mockMode));
 }
 
 export function startServer(port = PORT) {
