@@ -23,11 +23,11 @@ Suggested order: **1 → 2 → 3 → 4 → 5 → 6**. Each item is independent; 
 
 **Why:** Every keystroke and every progressive-details batch calls `applyFiltersAndRender()`, which re-filters, re-sorts, rebuilds the tag cloud, rewrites every table row, and calls `history.replaceState`.
 
-- [ ] Debounce the `#table-search-input` handler by ~150 ms.
-- [ ] Do not rebuild the tag cloud for text/sort/min-track/min-buyer changes; only rebuild it when tags or tag selection change.
-- [ ] Persist history filters only on actual filter changes, not after progressive-details renders.
-- [ ] Optionally coalesce progressive-details renders with `requestAnimationFrame` so bursts collapse into one render.
-- [ ] Make sure the final render after the last details batch is never skipped.
+- [x] Debounce the `#table-search-input` handler by ~150 ms.
+- [x] Do not rebuild the tag cloud for text/sort/min-track/min-buyer changes; only rebuild it when tags or tag selection change.
+- [x] Persist history filters only on actual filter changes, not after progressive-details renders.
+- [x] Optionally coalesce progressive-details renders with `requestAnimationFrame` so bursts collapse into one render.
+- [x] Make sure the final render after the last details batch is never skipped.
 
 **Done when:** typing in the table filter does not cause redundant full renders, and progressive loading does not rewrite history state on every batch.
 

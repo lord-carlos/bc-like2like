@@ -681,6 +681,7 @@ function applyExploreResponse(
   data: ExploreResponse,
   filters: FiltersState | null
 ) {
+  cancelTableSearchDebounce();
   currentSearchCore = normalizeSearchCore(core);
   currentSeed = data.seed;
   allReleases = data.releases || [];
@@ -716,7 +717,7 @@ function applyExploreResponse(
   filterSection.classList.remove("hidden");
   resultsTable.classList.remove("hidden");
 
-  applyFiltersAndRender();
+  applyFiltersAndRender({ rebuildTagCloud: true });
 }
 
 function restoreSearch(core: SearchCore, filters: FiltersState) {
@@ -741,6 +742,8 @@ function restoreSearch(core: SearchCore, filters: FiltersState) {
 
 function resetToEmptyState() {
   detailsLoadGeneration++;
+  cancelTableSearchDebounce();
+  cancelScheduledFiltersRender();
   currentSearchCore = null;
   currentSeed = null;
   allReleases = [];
@@ -845,10 +848,10 @@ async function loadProgressiveDetails(gen: number) {
         }
 
         tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})...`;
-        // Render intermediate batches so tags appear progressively. The final
-        // batch is rendered once after the loop instead of twice.
+        // Render intermediate batches so tags appear progressively, coalescing
+        // bursts into one frame. The final batch is rendered once after the loop.
         if (i + batchSize < pending.length) {
-          applyFiltersAndRender();
+          scheduleFiltersRender({ rebuildTagCloud: true });
         }
       }
     } catch {
@@ -858,12 +861,70 @@ async function loadProgressiveDetails(gen: number) {
 
   if (gen === detailsLoadGeneration) {
     tagProgressBadge.classList.add("hidden");
-    applyFiltersAndRender();
+    applyFiltersAndRender({ rebuildTagCloud: true });
   }
 }
 
 // --- Filtering & Sorting Engine ---
-function applyFiltersAndRender() {
+interface RenderOptions {
+  /** Rebuild the tag cloud; only needed when the tag data or selection changes. */
+  rebuildTagCloud?: boolean;
+  /** Snapshot the current filters into history; skip for background/detail renders. */
+  persistHistory?: boolean;
+}
+
+let scheduledRenderFrame: number | null = null;
+let scheduledRenderOptions: RenderOptions = {};
+
+/**
+ * Coalesce bursts of background renders (progressive details batches) into a
+ * single animation frame. A direct applyFiltersAndRender() call cancels any
+ * pending frame so the final render after the last batch is never skipped.
+ */
+function scheduleFiltersRender(options: RenderOptions) {
+  scheduledRenderOptions = {
+    rebuildTagCloud: Boolean(scheduledRenderOptions.rebuildTagCloud || options.rebuildTagCloud),
+    persistHistory: Boolean(scheduledRenderOptions.persistHistory || options.persistHistory),
+  };
+  if (scheduledRenderFrame !== null) return;
+
+  scheduledRenderFrame = requestAnimationFrame(() => {
+    const pending = scheduledRenderOptions;
+    scheduledRenderFrame = null;
+    scheduledRenderOptions = {};
+    applyFiltersAndRender(pending);
+  });
+}
+
+function cancelScheduledFiltersRender() {
+  if (scheduledRenderFrame === null) return;
+  cancelAnimationFrame(scheduledRenderFrame);
+  scheduledRenderFrame = null;
+  scheduledRenderOptions = {};
+}
+
+let tableSearchDebounceTimer: number | null = null;
+
+function cancelTableSearchDebounce() {
+  if (tableSearchDebounceTimer === null) return;
+  window.clearTimeout(tableSearchDebounceTimer);
+  tableSearchDebounceTimer = null;
+}
+
+/** Render a user-initiated filter change and snapshot it into history. */
+function applyUserFilterChange(options: { rebuildTagCloud?: boolean } = {}) {
+  // A pending keystroke render would only duplicate this one.
+  cancelTableSearchDebounce();
+  applyFiltersAndRender({
+    rebuildTagCloud: options.rebuildTagCloud,
+    persistHistory: true,
+  });
+}
+
+function applyFiltersAndRender(options: RenderOptions = {}) {
+  const { rebuildTagCloud = false, persistHistory = false } = options;
+  cancelScheduledFiltersRender();
+
   const q = searchQueryText.toLowerCase().trim();
 
   filteredReleases = allReleases.filter((rel) => {
@@ -940,12 +1001,16 @@ function applyFiltersAndRender() {
 
   renderActiveFilterChips();
 
-  renderTagCloud();
+  if (rebuildTagCloud) {
+    renderTagCloud();
+  }
   renderTableRows();
 
   // Keep the current history entry's filter snapshot up to date without adding
   // extra Back/Forward stops for every filter tweak.
-  persistFiltersToHistory();
+  if (persistHistory) {
+    persistFiltersToHistory();
+  }
 }
 
 function activeFilterChipHtml(kind: string, value: string, label: string): string {
@@ -1020,7 +1085,7 @@ function toggleTagFilter(tag: string) {
   } else {
     selectedTags.add(tag);
   }
-  applyFiltersAndRender();
+  applyUserFilterChange({ rebuildTagCloud: true });
 }
 
 function renderTableRows() {
@@ -1232,14 +1297,18 @@ document.querySelectorAll("th.sortable").forEach((th) => {
     }
 
     syncSortIndicators();
-    applyFiltersAndRender();
+    applyUserFilterChange();
   });
 });
 
 // --- Filter Bar Listeners ---
 tableSearchInput.addEventListener("input", () => {
   searchQueryText = tableSearchInput.value;
-  applyFiltersAndRender();
+  cancelTableSearchDebounce();
+  tableSearchDebounceTimer = window.setTimeout(() => {
+    tableSearchDebounceTimer = null;
+    applyFiltersAndRender({ persistHistory: true });
+  }, 150);
 });
 
 trackPresetButtons.querySelectorAll(".chip-btn").forEach((btn) => {
@@ -1262,7 +1331,7 @@ trackPresetButtons.querySelectorAll(".chip-btn").forEach((btn) => {
     }
     minTracksInput.value = minTracksFilter !== null ? String(minTracksFilter) : "";
     maxTracksInput.value = maxTracksFilter !== null ? String(maxTracksFilter) : "";
-    applyFiltersAndRender();
+    applyUserFilterChange();
   });
 });
 
@@ -1272,7 +1341,7 @@ function onTrackRangeManualInput() {
   const maxVal = parseInt(maxTracksInput.value, 10);
   minTracksFilter = Number.isFinite(minVal) && minVal > 0 ? minVal : null;
   maxTracksFilter = Number.isFinite(maxVal) && maxVal > 0 ? maxVal : null;
-  applyFiltersAndRender();
+  applyUserFilterChange();
 }
 
 minTracksInput.addEventListener("input", onTrackRangeManualInput);
@@ -1280,21 +1349,21 @@ maxTracksInput.addEventListener("input", onTrackRangeManualInput);
 
 minSharedSelect.addEventListener("change", () => {
   minSharedBuyers = Number(minSharedSelect.value) || 1;
-  applyFiltersAndRender();
+  applyUserFilterChange();
 });
 
 tagModeOrBtn.addEventListener("click", () => {
   tagMatchMode = "OR";
   tagModeOrBtn.classList.add("active");
   tagModeAndBtn.classList.remove("active");
-  applyFiltersAndRender();
+  applyUserFilterChange();
 });
 
 tagModeAndBtn.addEventListener("click", () => {
   tagMatchMode = "AND";
   tagModeAndBtn.classList.add("active");
   tagModeOrBtn.classList.remove("active");
-  applyFiltersAndRender();
+  applyUserFilterChange();
 });
 
 clearFiltersBtn.addEventListener("click", () => {
@@ -1310,7 +1379,7 @@ clearFiltersBtn.addEventListener("click", () => {
   trackPresetButtons.querySelectorAll(".chip-btn").forEach((b) => {
     b.classList.toggle("active", (b as HTMLElement).dataset.preset === "all");
   });
-  applyFiltersAndRender();
+  applyUserFilterChange({ rebuildTagCloud: true });
 });
 
 activeFiltersSummary.addEventListener("click", (e) => {
@@ -1340,7 +1409,7 @@ activeFiltersSummary.addEventListener("click", (e) => {
     return;
   }
 
-  applyFiltersAndRender();
+  applyUserFilterChange({ rebuildTagCloud: kind === "tag" });
 });
 
 // --- Saved Crate (Marking with P) ---
