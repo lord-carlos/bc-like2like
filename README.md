@@ -45,6 +45,19 @@ Then open **http://localhost:3000** and paste a Bandcamp track or album URL.
 - Every search updates the URL, so **Back / Forward** restores previous results and searches can be bookmarked or shared.
 - Set `PORT` to override the default port (`3000`).
 
+## Bandcamp Caching
+
+The server keeps an in-memory, byte-budgeted cache of low-level Bandcamp calls: release pages, supporter lists, fan collections, release details, and search results. This makes reloads and similar searches much cheaper without re-crawling supporter collections.
+
+Defaults:
+
+- **256 MB total** for all cached Bandcamp responses
+- **6 hours** for collectors, fan collections, and release details
+- **12 hours** for release pages
+- **2 hours** for autocomplete search results
+
+Override them with `BANDCAMP_CACHE_MAX_BYTES`, `BANDCAMP_CACHE_MAX_ENTRIES`, `BANDCAMP_CACHE_TTL_MS`, `BANDCAMP_PAGE_CACHE_TTL_MS`, and `BANDCAMP_SEARCH_CACHE_TTL_MS`. The cache is per server process and is lost on restart.
+
 ## Docker Compose
 
 1. Copy `.env.example` to `.env` and fill in your Traefik host variables:

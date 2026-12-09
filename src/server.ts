@@ -2,6 +2,7 @@ import { join } from "path";
 import {
   exploreBandcamp,
   fetchBatchReleaseDetails,
+  pruneBandcampCaches,
   searchBandcampReleases,
   UserError,
 } from "./bandcamp";
@@ -69,7 +70,7 @@ interface RateBucket {
 }
 const rateBuckets = new Map<string, RateBucket>();
 
-interface RequestServer {
+export interface RequestServer {
   requestIP(req: Request): { address: string } | null;
 }
 
@@ -167,14 +168,22 @@ function clampNumberParam(
   return Math.max(min, Math.min(max, value));
 }
 
-async function handleRequest(req: Request, server: RequestServer): Promise<Response> {
+export function resetRateLimitsForTests(): void {
+  rateBuckets.clear();
+}
+
+export async function handleRequest(
+  req: Request,
+  server: RequestServer,
+  mockMode = envMockFlag
+): Promise<Response> {
   const url = new URL(req.url);
   const pathname = url.pathname;
 
   // 1. Server status / config endpoint
   if (pathname === "/api/config" && req.method === "GET") {
     return jsonResponse({
-      defaultMockMode: envMockFlag,
+      defaultMockMode: mockMode,
     });
   }
 
@@ -191,7 +200,7 @@ async function handleRequest(req: Request, server: RequestServer): Promise<Respo
 
     try {
       const body = (await req.json()) as ExploreRequest;
-      const useMock = Boolean(envMockFlag || body.mock || url.searchParams.get("mock") === "1");
+      const useMock = Boolean(mockMode || body.mock || url.searchParams.get("mock") === "1");
 
       if (useMock) {
         // Small 250ms simulated delay so loading spinner can be seen in UI testing
@@ -222,7 +231,7 @@ async function handleRequest(req: Request, server: RequestServer): Promise<Respo
 
     try {
       const body = (await req.json()) as DetailsRequest;
-      const useMock = Boolean(envMockFlag || body.mock || url.searchParams.get("mock") === "1");
+      const useMock = Boolean(mockMode || body.mock || url.searchParams.get("mock") === "1");
 
       if (useMock) {
         await new Promise((r) => setTimeout(r, 180));
@@ -252,7 +261,7 @@ async function handleRequest(req: Request, server: RequestServer): Promise<Respo
 
     try {
       const q = (url.searchParams.get("q") || "").slice(0, 100);
-      const useMock = Boolean(envMockFlag || url.searchParams.get("mock") === "1");
+      const useMock = Boolean(mockMode || url.searchParams.get("mock") === "1");
 
       if (useMock) {
         return jsonResponse({ results: buildMockSearchResults(q), mockMode: true });
@@ -358,26 +367,39 @@ async function handleRequest(req: Request, server: RequestServer): Promise<Respo
   return new Response("Not Found", { status: 404 });
 }
 
-const server = Bun.serve({
-  port: PORT,
-  maxRequestBodySize: MAX_BODY_BYTES,
-  async fetch(req, srv) {
-    try {
-      return secure(await handleRequest(req, srv));
-    } catch (err) {
-      console.error("Unhandled request error:", err);
-      return secure(
-        new Response("Internal Server Error", {
-          status: 500,
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
-        })
-      );
-    }
-  },
-});
+export function startServer(port = PORT) {
+  const server = Bun.serve({
+    port,
+    maxRequestBodySize: MAX_BODY_BYTES,
+    async fetch(req, srv) {
+      try {
+        return secure(await handleRequest(req, srv));
+      } catch (err) {
+        console.error("Unhandled request error:", err);
+        return secure(
+          new Response("Internal Server Error", {
+            status: 500,
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+          })
+        );
+      }
+    },
+  });
 
-console.log(
-  `🎧 BC Like2Like server listening on http://localhost:${server.port} ${
-    envMockFlag ? "[MOCK MODE ENABLED - ZERO BANDCAMP CALLS]" : "[LIVE MODE]"
-  }`
-);
+  // Expired entries are ignored on read, but a periodic sweep is needed to
+  // actually release their bytes when the cache is idle.
+  const pruneTimer = setInterval(() => pruneBandcampCaches(), 60_000);
+  (pruneTimer as { unref?: () => void }).unref?.();
+
+  console.log(
+    `🎧 BC Like2Like server listening on http://localhost:${server.port} ${
+      envMockFlag ? "[MOCK MODE ENABLED - ZERO BANDCAMP CALLS]" : "[LIVE MODE]"
+    }`
+  );
+
+  return server;
+}
+
+if (import.meta.main) {
+  startServer();
+}

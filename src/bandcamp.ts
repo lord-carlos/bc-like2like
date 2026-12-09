@@ -10,6 +10,7 @@ import type {
   SupporterBadge,
   TrackItem,
 } from "./types";
+import { TtlLruCache } from "./ttlCache";
 
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -19,6 +20,66 @@ const MAX_CONCURRENT_OUTBOUND = Math.max(
   1,
   Number(process.env.MAX_CONCURRENT_OUTBOUND) || 24
 );
+
+const HOUR_MS = 60 * 60 * 1000;
+const CACHE_VERSION = "v1";
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+const BANDCAMP_CACHE_MAX_BYTES = readPositiveIntEnv(
+  "BANDCAMP_CACHE_MAX_BYTES",
+  256 * 1024 * 1024
+);
+const BANDCAMP_CACHE_MAX_ENTRIES = readPositiveIntEnv("BANDCAMP_CACHE_MAX_ENTRIES", 10_000);
+const BANDCAMP_CACHE_TTL_MS = readPositiveIntEnv("BANDCAMP_CACHE_TTL_MS", 6 * HOUR_MS);
+const RELEASE_PAGE_CACHE_TTL_MS = readPositiveIntEnv(
+  "BANDCAMP_PAGE_CACHE_TTL_MS",
+  12 * HOUR_MS
+);
+const SEARCH_CACHE_TTL_MS = readPositiveIntEnv("BANDCAMP_SEARCH_CACHE_TTL_MS", 2 * HOUR_MS);
+
+/**
+ * One shared, byte-capped cache for every low-level Bandcamp call.
+ * Keys are namespaced (page/collectors/fan/detail/search) so a single LRU
+ * budget covers all of them.
+ */
+const bandcampCache = new TtlLruCache<any>({
+  ttlMs: BANDCAMP_CACHE_TTL_MS,
+  maxEntries: BANDCAMP_CACHE_MAX_ENTRIES,
+  maxBytes: BANDCAMP_CACHE_MAX_BYTES,
+});
+
+const fanCollectionLocks = new Map<number, Promise<unknown>>();
+
+function cacheKey(...parts: Array<string | number>): string {
+  return `${CACHE_VERSION}:${parts.join(":")}`;
+}
+
+function normalizeUrlForCache(input: string): string {
+  try {
+    const url = new URL(input.trim());
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return input.trim();
+  }
+}
+
+export function clearBandcampCaches(): void {
+  bandcampCache.clear();
+  fanCollectionLocks.clear();
+}
+
+export function pruneBandcampCaches(): void {
+  bandcampCache.pruneExpired();
+}
+
+export function getBandcampCacheStats() {
+  return bandcampCache.stats();
+}
 
 /** Errors that are safe to show to the end user. */
 export class UserError extends Error {
@@ -149,16 +210,16 @@ function decodeHtmlEntities(str: string): string {
     .replace(/&amp;/g, "&");
 }
 
-// Simple LRU cache for release details (tags + tracklists)
-const detailsCache = new Map<string, ReleaseDetails>();
-const MAX_CACHE_SIZE = 500;
+function detailsCacheKey(key: string): string {
+  return cacheKey("details", key);
+}
+
+function getCachedReleaseDetails(key: string): ReleaseDetails | null {
+  return bandcampCache.get(detailsCacheKey(key));
+}
 
 function cacheReleaseDetails(key: string, details: ReleaseDetails) {
-  if (detailsCache.size >= MAX_CACHE_SIZE) {
-    const firstKey = detailsCache.keys().next().value;
-    if (firstKey) detailsCache.delete(firstKey);
-  }
-  detailsCache.set(key, details);
+  bandcampCache.set(detailsCacheKey(key), details);
 }
 
 interface ParsedReleasePage {
@@ -174,7 +235,18 @@ interface ParsedReleasePage {
 
 export async function parseBandcampReleasePage(inputUrl: string): Promise<ParsedReleasePage> {
   const parsedUrl = validateBandcampUrl(inputUrl);
+  const key = cacheKey("page", normalizeUrlForCache(parsedUrl.toString()));
 
+  return bandcampCache.getOrLoad(
+    key,
+    () => parseBandcampReleasePageUncached(parsedUrl),
+    RELEASE_PAGE_CACHE_TTL_MS
+  );
+}
+
+async function parseBandcampReleasePageUncached(
+  parsedUrl: URL
+): Promise<ParsedReleasePage> {
   const res = await fetchBandcamp(parsedUrl);
 
   if (!res.ok) {
@@ -312,12 +384,48 @@ interface RawCollector {
   mod_date?: string;
 }
 
-async function fetchReleaseCollectors(
+export async function fetchReleaseCollectors(
   originHost: string,
   tralbumType: "a" | "t",
   tralbumId: number,
   count = 500
 ): Promise<RawCollector[]> {
+  const key = cacheKey(
+    "collectors",
+    originHost.toLowerCase(),
+    tralbumType,
+    tralbumId,
+    count
+  );
+
+  try {
+    return await bandcampCache.getOrLoad(
+      key,
+      async () => {
+        const result = await fetchReleaseCollectorsUncached(
+          originHost,
+          tralbumType,
+          tralbumId,
+          count
+        );
+        if (result === null) {
+          throw new Error("Failed to fetch Bandcamp collectors");
+        }
+        return result;
+      },
+      BANDCAMP_CACHE_TTL_MS
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function fetchReleaseCollectorsUncached(
+  originHost: string,
+  tralbumType: "a" | "t",
+  tralbumId: number,
+  count = 500
+): Promise<RawCollector[] | null> {
   const endpoint = new URL(`https://${originHost}/api/tralbumcollectors/2/thumbs`);
   const res = await fetchBandcamp(endpoint, {
     method: "POST",
@@ -331,12 +439,59 @@ async function fetchReleaseCollectors(
     }),
   });
 
-  if (!res.ok) return [];
+  if (!res.ok) return null;
   const data: any = await res.json();
   return Array.isArray(data?.results) ? data.results : [];
 }
 
-async function fetchFanCollection(fanId: number, count: number): Promise<any> {
+interface CachedFanCollection {
+  count: number;
+  data: any;
+}
+
+export async function fetchFanCollection(fanId: number, count: number): Promise<any> {
+  const key = cacheKey("fan", fanId);
+  const cached = bandcampCache.get(key) as CachedFanCollection | null;
+  if (cached && cached.count >= count) {
+    return sliceFanCollection(cached, count);
+  }
+
+  // Serialise depth upgrades for a single fan. Two concurrent searches asking
+  // for 15 and 30 items must not both fetch the smaller depth.
+  const previous = fanCollectionLocks.get(fanId) ?? Promise.resolve();
+  const task = previous
+    .catch(() => undefined)
+    .then(async () => {
+      const current = bandcampCache.get(key) as CachedFanCollection | null;
+      if (current && current.count >= count) {
+        return sliceFanCollection(current, count);
+      }
+
+      const data = await fetchFanCollectionUncached(fanId, count);
+      if (!data) return null;
+
+      const entry: CachedFanCollection = { count, data };
+      bandcampCache.set(key, entry);
+      return sliceFanCollection(entry, count);
+    });
+
+  fanCollectionLocks.set(fanId, task);
+  try {
+    return await task;
+  } finally {
+    if (fanCollectionLocks.get(fanId) === task) {
+      fanCollectionLocks.delete(fanId);
+    }
+  }
+}
+
+function sliceFanCollection(entry: CachedFanCollection, count: number): any {
+  if (!entry.data || !Array.isArray(entry.data.items)) return entry.data;
+  if (entry.data.items.length <= count) return entry.data;
+  return { ...entry.data, items: entry.data.items.slice(0, count) };
+}
+
+async function fetchFanCollectionUncached(fanId: number, count: number): Promise<any> {
   const endpoint = new URL("https://bandcamp.com/api/fancollection/1/collection_items");
   const res = await fetchBandcamp(endpoint, {
     method: "POST",
@@ -526,7 +681,7 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
             : existing.latestPurchaseDate;
         }
       } else {
-        const cached = detailsCache.get(key);
+        const cached = getCachedReleaseDetails(key);
         const artUrl =
           item.item_art?.url ||
           item.item_art_url ||
@@ -622,7 +777,7 @@ export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<Det
       : null;
     if (!requestedKey) return;
 
-    const cached = detailsCache.get(requestedKey);
+    const cached = getCachedReleaseDetails(requestedKey);
     if (cached) {
       details[requestedKey] = cached;
       return;
@@ -667,9 +822,29 @@ export async function searchBandcampReleases(query: string): Promise<SearchResul
   const q = typeof query === "string" ? query.trim().slice(0, 100) : "";
   if (!q) return [];
 
+  const key = cacheKey("search", q.toLowerCase());
+
+  try {
+    return await bandcampCache.getOrLoad(
+      key,
+      async () => {
+        const results = await searchBandcampReleasesUncached(q);
+        if (results === null) throw new Error("Failed to search Bandcamp");
+        return results;
+      },
+      SEARCH_CACHE_TTL_MS
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function searchBandcampReleasesUncached(
+  q: string
+): Promise<SearchResultItem[] | null> {
   const searchUrl = new URL(`https://bandcamp.com/search?q=${encodeURIComponent(q)}`);
   const res = await fetchBandcamp(searchUrl);
-  if (!res.ok) return [];
+  if (!res.ok) return null;
 
   const html = await res.text();
   const results: SearchResultItem[] = [];
