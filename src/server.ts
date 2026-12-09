@@ -469,6 +469,17 @@ export function startServer(port = PORT) {
     }`
   );
 
+  // Warm the production bundle in the background so the first visitor does not
+  // pay Bun.build latency. Dev mode intentionally rebuilds on every request.
+  if (process.env.NODE_ENV === "production") {
+    void getFrontendJs().catch((err) => {
+      console.warn(
+        "Frontend bundle warmup failed; the first /app.js request will retry:",
+        err
+      );
+    });
+  }
+
   return server;
 }
 

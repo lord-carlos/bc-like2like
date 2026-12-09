@@ -77,10 +77,10 @@ Suggested order: **1 → 2 → 3 → 4 → 5 → 6**. Each item is independent; 
 
 **Why:** In production the frontend is built lazily on the first `/app.js` request, so the first visitor pays `Bun.build` latency.
 
-- [ ] In `startServer()` in `src/server.ts`, trigger `getFrontendJs()` in the background after the server starts listening.
-- [ ] Do not block startup or request handling on the warmup.
-- [ ] Log a warning if warmup fails, and let the normal request path retry.
-- [ ] Make sure dev mode still rebuilds per request and does not serve a stale bundle.
+- [x] In `startServer()` in `src/server.ts`, trigger `getFrontendJs()` in the background after the server starts listening.
+- [x] Do not block startup or request handling on the warmup.
+- [x] Log a warning if warmup fails, and let the normal request path retry.
+- [x] Make sure dev mode still rebuilds per request and does not serve a stale bundle.
 
 **Done when:** the server logs that it is listening immediately, and the first `/app.js` request after startup does not pay the build cost.
 
