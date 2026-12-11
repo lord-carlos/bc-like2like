@@ -45,6 +45,24 @@ Then open **http://localhost:3000** and paste a Bandcamp track or album URL.
 - Every search updates the URL, so **Back / Forward** restores previous results and searches can be bookmarked or shared.
 - Set `PORT` to override the default port (`3000`).
 
+## Bandcamp Rate Limiting
+
+All Bandcamp API traffic stays on the server. Outbound requests share a process-wide pacer, so concurrent searches cannot burst past the configured rate. Bandcamp `429` responses trigger a shared cooldown, while network errors, `408`, and `5xx` responses use bounded exponential backoff with jitter.
+
+Defaults:
+
+- **5 requests/second**
+- **24 concurrent outbound requests**
+- **4 retries** after the initial attempt
+- **500 ms** initial retry delay, capped at **15 seconds**
+- **30 seconds** maximum shared cooldown after a Bandcamp `429`
+
+Override these with `BANDCAMP_REQUESTS_PER_SECOND`, `BANDCAMP_MAX_CONCURRENT_OUTBOUND`, `BANDCAMP_MAX_RETRIES`, `BANDCAMP_RETRY_BASE_MS`, `BANDCAMP_RETRY_MAX_MS`, and `BANDCAMP_RATE_LIMIT_COOLDOWN_MS`.
+
+The inbound per-IP API limits are configurable with `API_RATE_LIMIT_WINDOW_MS`, `API_RATE_LIMIT_EXPLORE`, `API_RATE_LIMIT_DETAILS`, `API_RATE_LIMIT_SEARCH`, `API_RATE_LIMIT_MOCK_AUDIO`, and `API_RATE_LIMIT_APP_JS`.
+
+The frontend shows spinners while calling this app's backend, retries transient backend failures twice, and displays a specific warning when Bandcamp is throttling requests. Already-loaded results remain visible if background release-detail loading is interrupted.
+
 ## Bandcamp Caching
 
 The server keeps an in-memory, byte-budgeted cache of low-level Bandcamp calls: release pages, supporter lists, fan collections, release details, and search results. This makes reloads and similar searches much cheaper without re-crawling supporter collections.

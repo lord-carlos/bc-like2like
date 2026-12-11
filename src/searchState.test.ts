@@ -62,6 +62,15 @@ describe("searchCoreFromParams", () => {
       ...DEFAULT_SEARCH_CORE,
       url: "https://artist.bandcamp.com/album/release",
     });
+    expect(parsed?.fanCount).toBe(15);
+  });
+
+  test("preserves an explicit 30-buyer search", () => {
+    const parsed = searchCoreFromParams(
+      new URLSearchParams("url=https%3A%2F%2Fartist.bandcamp.com%2Falbum%2Frelease&fans=30")
+    );
+    expect(parsed?.fanCount).toBe(30);
+    expect(searchCoreToParams(parsed!).get("fans")).toBe("30");
   });
 
   test("ignores invalid option values and falls back to defaults", () => {
@@ -70,7 +79,7 @@ describe("searchCoreFromParams", () => {
     );
     expect(parsed?.sortOrder).toBe("most_shared");
     expect(parsed?.supporterMode).toBe("recent");
-    expect(parsed?.fanCount).toBe(30);
+    expect(parsed?.fanCount).toBe(15);
   });
 
   test("treats mock=1 as a search even without a seed URL", () => {
@@ -107,7 +116,7 @@ describe("normalizeSearchCore", () => {
       url: "https://a.bandcamp.com/track/x",
       sortOrder: "random",
       supporterMode: "random",
-      fanCount: 30,
+      fanCount: 15,
       freshnessCount: 30,
       maxResults: 80,
       mock: true,

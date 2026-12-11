@@ -11,15 +11,19 @@ import type {
   TrackItem,
 } from "./types";
 import { TtlLruCache } from "./ttlCache";
+import {
+  BandcampRateLimitError,
+  BandcampUpstreamError,
+  OutboundLimiter,
+  fetchWithRetry,
+} from "./outboundLimiter";
+
+export { BandcampRateLimitError, BandcampUpstreamError } from "./outboundLimiter";
 
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const MAX_REDIRECTS = 3;
-const MAX_CONCURRENT_OUTBOUND = Math.max(
-  1,
-  Number(process.env.MAX_CONCURRENT_OUTBOUND) || 24
-);
 
 const HOUR_MS = 60 * 60 * 1000;
 const CACHE_VERSION = "v1";
@@ -27,6 +31,52 @@ const CACHE_VERSION = "v1";
 function readPositiveIntEnv(name: string, fallback: number): number {
   const value = Number(process.env[name]);
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+function readPositiveFloatEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function readNonNegativeIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
+const outboundLimiter = new OutboundLimiter<Response>({
+  requestsPerSecond: readPositiveFloatEnv("BANDCAMP_REQUESTS_PER_SECOND", 5),
+  maxConcurrent: readPositiveIntEnv(
+    process.env.BANDCAMP_MAX_CONCURRENT_OUTBOUND !== undefined
+      ? "BANDCAMP_MAX_CONCURRENT_OUTBOUND"
+      : "MAX_CONCURRENT_OUTBOUND",
+    24
+  ),
+  maxRetries: readNonNegativeIntEnv("BANDCAMP_MAX_RETRIES", 4),
+  retryBaseMs: readPositiveIntEnv("BANDCAMP_RETRY_BASE_MS", 500),
+  retryMaxMs: readPositiveIntEnv("BANDCAMP_RETRY_MAX_MS", 15_000),
+  rateLimitCooldownMs: readPositiveIntEnv("BANDCAMP_RATE_LIMIT_COOLDOWN_MS", 30_000),
+});
+
+export function resetOutboundLimiterForTests(
+  overrides: Partial<{
+    requestsPerSecond: number;
+    maxConcurrent: number;
+    maxRetries: number;
+    retryBaseMs: number;
+    retryMaxMs: number;
+    rateLimitCooldownMs: number;
+  }> = {}
+): void {
+  outboundLimiter.updateOptionsForTests({
+    requestsPerSecond: 1000,
+    maxRetries: 0,
+    retryBaseMs: 0,
+    rateLimitCooldownMs: 0,
+    ...overrides,
+  });
+  outboundLimiter.resetForTests();
 }
 
 const BANDCAMP_CACHE_MAX_BYTES = readPositiveIntEnv(
@@ -133,24 +183,6 @@ function getHeaders(hostname: string, extra?: Record<string, string>): Record<st
   return headers;
 }
 
-// Global cap on concurrent outbound requests so a single caller cannot exhaust
-// sockets or turn the app into a high-volume proxy.
-let activeOutbound = 0;
-const outboundQueue: Array<() => void> = [];
-
-async function withOutboundSlot<T>(task: () => Promise<T>): Promise<T> {
-  if (activeOutbound >= MAX_CONCURRENT_OUTBOUND) {
-    await new Promise<void>((resolve) => outboundQueue.push(resolve));
-  }
-  activeOutbound++;
-  try {
-    return await task();
-  } finally {
-    activeOutbound--;
-    outboundQueue.shift()?.();
-  }
-}
-
 interface SafeFetchOptions {
   method?: string;
   body?: string;
@@ -165,13 +197,15 @@ async function fetchBandcamp(url: URL, opts: SafeFetchOptions = {}): Promise<Res
   let current = validateBandcampUrl(url.toString());
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const res = await withOutboundSlot(() =>
-      fetch(current.toString(), {
+    const res = await fetchWithRetry(
+      outboundLimiter,
+      current.toString(),
+      {
         method: opts.method,
         body: opts.body,
         headers: getHeaders(current.hostname, opts.headers),
         redirect: "manual",
-      })
+      }
     );
 
     if (res.status >= 300 && res.status < 400) {
@@ -415,7 +449,10 @@ export async function fetchReleaseCollectors(
       },
       BANDCAMP_CACHE_TTL_MS
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof BandcampRateLimitError || error instanceof BandcampUpstreamError) {
+      throw error;
+    }
     return [];
   }
 }
@@ -605,7 +642,7 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
     };
   }
 
-  const desiredFanCount = clampInt(req.fanCount, 30, 1, 120);
+  const desiredFanCount = clampInt(req.fanCount, 15, 1, 120);
   const freshnessCount = clampInt(req.freshnessCount, 30, 5, 250);
   const supporterMode = req.supporterMode === "random" ? "random" : "recent";
 
@@ -614,14 +651,21 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
       ? collectors.slice(0, desiredFanCount)
       : sampleArrayRandomly(collectors, desiredFanCount);
 
+  let fanRateLimitError: BandcampRateLimitError | null = null;
   const fanCollections = await mapWithConcurrency(selectedFans, 8, async (fan) => {
+    if (fanRateLimitError) return { fan, data: null };
     try {
       const data = await fetchFanCollection(fan.fan_id, freshnessCount);
       return { fan, data };
-    } catch {
+    } catch (error) {
+      if (error instanceof BandcampRateLimitError) {
+        fanRateLimitError ??= error;
+      }
       return { fan, data: null };
     }
   });
+
+  if (fanRateLimitError) throw fanRateLimitError;
 
   const releaseMap = new Map<string, DiscoveredRelease>();
   const seedId = releasePage.tralbumId;
@@ -803,7 +847,10 @@ export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<Det
       // crafted key/itemUrl pair cannot poison another release's cached details.
       details[requestedKey] =
         derivedKey === requestedKey ? entry : { key: requestedKey, tags: [], tracks: [] };
-    } catch {
+    } catch (error) {
+      if (error instanceof BandcampRateLimitError || error instanceof BandcampUpstreamError) {
+        throw error;
+      }
       details[requestedKey] = {
         key: requestedKey,
         tags: [],
@@ -834,7 +881,10 @@ export async function searchBandcampReleases(query: string): Promise<SearchResul
       },
       SEARCH_CACHE_TTL_MS
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof BandcampRateLimitError || error instanceof BandcampUpstreamError) {
+      throw error;
+    }
     return [];
   }
 }

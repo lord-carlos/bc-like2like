@@ -1,3 +1,4 @@
+import { apiFetch, formatApiError, type ApiRetryEvent } from "./apiClient";
 import type {
   DetailsResponse,
   DiscoveredRelease,
@@ -333,9 +334,18 @@ function persistFiltersToHistory() {
   writeSearchHistory(currentSearchCore, readFiltersFromDom(), "replace");
 }
 
+function setExploreButtonLoading(label = "Exploring…") {
+  exploreSubmitBtn.disabled = true;
+  exploreSubmitBtn.classList.add("is-loading");
+  exploreSubmitBtn.textContent = label;
+  exploreSubmitBtn.setAttribute("aria-busy", "true");
+}
+
 function setExploreButtonIdle() {
   exploreSubmitBtn.disabled = false;
+  exploreSubmitBtn.classList.remove("is-loading");
   exploreSubmitBtn.textContent = "Explore Supporters";
+  exploreSubmitBtn.removeAttribute("aria-busy");
 }
 
 // --- Utility Functions ---
@@ -399,14 +409,36 @@ function getActiveTrackForRelease(rel: DiscoveredRelease): TrackItem | null {
   return rel.tracks[idx] || rel.tracks[0] || rel.featuredTrack || null;
 }
 
-function showStatus(msg: string, isError = false) {
-  statusMessage.textContent = msg;
-  statusMessage.classList.remove("hidden");
-  statusMessage.classList.toggle("error", isError);
+type StatusTone = "normal" | "loading" | "warning" | "error";
+
+function showStatus(msg: string, tone: StatusTone = "normal") {
+  statusMessage.replaceChildren();
+  if (tone === "loading" || tone === "warning") {
+    const spinner = document.createElement("span");
+    spinner.className = "spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    statusMessage.append(spinner);
+  }
+  statusMessage.append(document.createTextNode(msg));
+  statusMessage.classList.remove("hidden", "error", "warning", "loading");
+  if (tone !== "normal") statusMessage.classList.add(tone);
+  statusMessage.setAttribute("role", tone === "error" ? "alert" : "status");
 }
 
 function hideStatus() {
   statusMessage.classList.add("hidden");
+  statusMessage.removeAttribute("role");
+}
+
+function describeRetry(event: ApiRetryEvent): string {
+  const seconds = Math.max(1, Math.ceil(event.delayMs / 1000));
+  if (event.error instanceof Error && "source" in event.error && event.error.source === "bandcamp") {
+    return `Bandcamp is limiting requests. Retrying in ${seconds}s…`;
+  }
+  if (event.error instanceof Error && "status" in event.error && event.error.status === 429) {
+    return `Too many requests. Retrying in ${seconds}s…`;
+  }
+  return `Connection interrupted. Retrying in ${seconds}s…`;
 }
 
 // --- Theme Management (System / Dark / Light) ---
@@ -488,8 +520,9 @@ async function initApp() {
 
   let showDevTools = false;
   try {
-    const res = await fetch("/api/config");
-    const cfg = await res.json();
+    const cfg = await apiFetch<{ devTools?: boolean; defaultMockMode?: boolean }>("/api/config", {
+      retries: 1,
+    });
     showDevTools = Boolean(cfg.devTools);
     isMockMode = Boolean(cfg.defaultMockMode || (showDevTools && urlMockParam));
   } catch {
@@ -580,16 +613,23 @@ urlInput.addEventListener("input", () => {
     searchAbortController = controller;
 
     try {
-      const res = await fetch(
+      showSearchDropdownStatus("Searching Bandcamp…", "loading");
+      const data = await apiFetch<{ results: SearchResultItem[] }>(
         `/api/search?q=${encodeURIComponent(val)}${isMockMode ? "&mock=1" : ""}`,
-        { signal: controller.signal }
+        {
+          signal: controller.signal,
+          onRetry: (event) => {
+            if (!controller.signal.aborted) {
+              showSearchDropdownStatus(describeRetry(event), "warning");
+            }
+          },
+        }
       );
-      const data = await res.json();
       if (controller.signal.aborted) return;
       renderSearchDropdown(data.results || []);
-    } catch {
+    } catch (error) {
       if (!controller.signal.aborted) {
-        searchDropdown.classList.add("hidden");
+        showSearchDropdownStatus(formatApiError(error), "error");
       }
     } finally {
       if (searchAbortController === controller) {
@@ -598,6 +638,11 @@ urlInput.addEventListener("input", () => {
     }
   }, 280);
 });
+
+function showSearchDropdownStatus(message: string, tone: "loading" | "warning" | "error") {
+  searchDropdown.innerHTML = `<div class="search-status ${tone}"><span class="spinner" aria-hidden="true"></span><span>${escapeHtml(message)}</span></div>`;
+  searchDropdown.classList.remove("hidden");
+}
 
 function renderSearchDropdown(items: SearchResultItem[]) {
   if (items.length === 0) {
@@ -660,19 +705,19 @@ async function runExplore(options: ExploreRunOptions = {}) {
   const historyFilters = options.filters ? normalizeFilters(options.filters) : null;
 
   if (!core.url && !core.mock) {
-    showStatus("Please paste a Bandcamp track or album URL.", true);
+    showStatus("Please paste a Bandcamp track or album URL.", "error");
     return;
   }
 
   detailsLoadGeneration++;
   const currentGen = detailsLoadGeneration;
 
-  exploreSubmitBtn.disabled = true;
-  exploreSubmitBtn.textContent = "Exploring...";
+  setExploreButtonLoading();
   showStatus(
     core.mock
       ? "Loading offline mock dataset..."
-      : "Fetching supporters and scanning their collections..."
+      : "Fetching supporters and scanning their collections...",
+    "loading"
   );
 
   const reqBody: ExploreRequest = {
@@ -686,19 +731,19 @@ async function runExplore(options: ExploreRunOptions = {}) {
   };
 
   try {
-    const res = await fetch("/api/explore", {
+    const exploreData = await apiFetch<ExploreResponse>("/api/explore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(reqBody),
+      onRetry: (event) => {
+        if (currentGen === detailsLoadGeneration) {
+          setExploreButtonLoading("Retrying…");
+          showStatus(describeRetry(event), "warning");
+        }
+      },
     });
 
-    const data = await res.json();
     if (currentGen !== detailsLoadGeneration) return;
-    if (!res.ok || data.error) {
-      throw new Error(data.error || "Failed to explore release");
-    }
-
-    const exploreData = data as ExploreResponse;
     setCachedSearchResult(searchCoreKey(core), exploreData);
 
     applyExploreResponse(core, exploreData, historyFilters);
@@ -715,7 +760,7 @@ async function runExplore(options: ExploreRunOptions = {}) {
     if (currentGen !== detailsLoadGeneration) return;
     // Keep filter persistence pointed at the search that is still on screen.
     currentSearchCore = getHistorySearchCore();
-    showStatus(err?.message || "An error occurred while contacting Bandcamp.", true);
+    showStatus(formatApiError(err), "error");
   } finally {
     if (currentGen === detailsLoadGeneration) {
       setExploreButtonIdle();
@@ -751,8 +796,7 @@ function applyExploreResponse(
 
   if (allReleases.length === 0) {
     showStatus(
-      "No streamable co-purchases found for this release (or it has 0 public supporters). Try another release!",
-      false
+      "No streamable co-purchases found for this release (or it has 0 public supporters). Try another release!"
     );
     filterSection.classList.add("hidden");
     resultsTable.classList.add("hidden");
@@ -807,6 +851,7 @@ function resetToEmptyState() {
   filterSection.classList.add("hidden");
   resultsTable.classList.add("hidden");
   resultsTbody.innerHTML = "";
+  tagProgressBadge.classList.remove("is-loading");
   tagProgressBadge.classList.add("hidden");
   searchDropdown.classList.add("hidden");
   setExploreButtonIdle();
@@ -851,6 +896,7 @@ function renderSeedBanner(data: ExploreResponse) {
 async function loadProgressiveDetails(gen: number) {
   const pending = allReleases.filter((r) => !r.detailsLoaded);
   if (pending.length === 0) {
+    tagProgressBadge.classList.remove("is-loading");
     tagProgressBadge.classList.add("hidden");
     renderTagCloud();
     return;
@@ -858,56 +904,69 @@ async function loadProgressiveDetails(gen: number) {
 
   const batchSize = 20;
   let loadedCount = allReleases.length - pending.length;
+  let stoppedEarly = false;
   tagProgressBadge.classList.remove("hidden");
-  tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})...`;
+  tagProgressBadge.classList.add("is-loading");
+  tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})…`;
 
   for (let i = 0; i < pending.length; i += batchSize) {
     if (gen !== detailsLoadGeneration) return; // Cancelled by a newer search
 
     const slice = pending.slice(i, i + batchSize);
     try {
-      const res = await fetch("/api/details", {
+      const data = await apiFetch<DetailsResponse>("/api/details", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           items: slice.map((r) => ({ key: r.key, itemUrl: r.itemUrl })),
           mock: isMockMode,
         }),
+        onRetry: (event) => {
+          if (gen === detailsLoadGeneration) {
+            tagProgressBadge.textContent = `Retrying tags (${loadedCount}/${allReleases.length})…`;
+            showStatus(describeRetry(event), "warning");
+          }
+        },
       });
 
       if (gen !== detailsLoadGeneration) return;
 
-      if (res.ok) {
-        const data = (await res.json()) as DetailsResponse;
-        for (const rel of slice) {
-          const d = data.details?.[rel.key];
-          if (d) {
-            rel.tags = d.tags || [];
-            if (Array.isArray(d.tracks) && d.tracks.length > 0) {
-              rel.tracks = d.tracks;
-            }
-            if (d.numStreamableTracks) {
-              rel.numStreamableTracks = d.numStreamableTracks;
-            }
+      for (const rel of slice) {
+        const d = data.details?.[rel.key];
+        if (d) {
+          rel.tags = d.tags || [];
+          if (Array.isArray(d.tracks) && d.tracks.length > 0) {
+            rel.tracks = d.tracks;
           }
-          rel.detailsLoaded = true;
-          loadedCount++;
+          if (d.numStreamableTracks) {
+            rel.numStreamableTracks = d.numStreamableTracks;
+          }
         }
-
-        tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})...`;
-        // Render intermediate batches so tags appear progressively, coalescing
-        // bursts into one frame. The final batch is rendered once after the loop.
-        if (i + batchSize < pending.length) {
-          scheduleFiltersRender({ rebuildTagCloud: true });
-        }
+        rel.detailsLoaded = true;
+        loadedCount++;
       }
-    } catch {
-      // Ignore single batch error and continue
+
+      tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})…`;
+      // Render intermediate batches so tags appear progressively, coalescing
+      // bursts into one frame. The final batch is rendered once after the loop.
+      if (i + batchSize < pending.length) {
+        scheduleFiltersRender({ rebuildTagCloud: true });
+      }
+    } catch (error) {
+      if (gen !== detailsLoadGeneration) return;
+      stoppedEarly = true;
+      showStatus(
+        `${formatApiError(error)} Release details already loaded are still available.`,
+        "error"
+      );
+      break;
     }
   }
 
   if (gen === detailsLoadGeneration) {
+    tagProgressBadge.classList.remove("is-loading");
     tagProgressBadge.classList.add("hidden");
+    if (!stoppedEarly) hideStatus();
     applyFiltersAndRender({ rebuildTagCloud: true });
   }
 }

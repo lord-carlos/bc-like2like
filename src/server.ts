@@ -1,5 +1,7 @@
 import { join } from "path";
 import {
+  BandcampRateLimitError,
+  BandcampUpstreamError,
   exploreBandcamp,
   fetchBatchReleaseDetails,
   pruneBandcampCaches,
@@ -62,7 +64,17 @@ function getFrontendJs(): Promise<string> {
 }
 
 // --- Basic in-memory rate limiting ---
-const RATE_WINDOW_MS = 60_000;
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+const RATE_WINDOW_MS = readPositiveIntEnv("API_RATE_LIMIT_WINDOW_MS", 60_000);
+const EXPLORE_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_EXPLORE", 10);
+const DETAILS_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_DETAILS", 120);
+const SEARCH_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_SEARCH", 60);
+const MOCK_AUDIO_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_MOCK_AUDIO", 300);
+const APP_JS_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_APP_JS", 120);
 const MAX_TRACKED_CLIENTS = 10_000;
 interface RateBucket {
   count: number;
@@ -231,6 +243,51 @@ function publicErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+function appRateLimitResponse(message: string, retryAfter: number): Response {
+  return jsonResponse(
+    {
+      error: message,
+      code: "APP_RATE_LIMITED",
+      source: "app",
+      retryAfterSeconds: retryAfter,
+    },
+    429,
+    { "Retry-After": String(retryAfter) }
+  );
+}
+
+function bandcampErrorResponse(err: unknown, fallback: string): Response {
+  if (err instanceof BandcampRateLimitError) {
+    const retryAfterSeconds = Math.max(1, Math.ceil(err.retryAfterMs / 1000));
+    return jsonResponse(
+      {
+        error: "Bandcamp is limiting requests. Please wait a moment and try again.",
+        code: "BANDCAMP_RATE_LIMITED",
+        source: "bandcamp",
+        retryAfterSeconds,
+      },
+      429,
+      { "Retry-After": String(retryAfterSeconds) }
+    );
+  }
+
+  if (err instanceof BandcampUpstreamError) {
+    return jsonResponse(
+      {
+        error: "Bandcamp is temporarily unavailable. Please try again shortly.",
+        code: "BANDCAMP_UNAVAILABLE",
+        source: "bandcamp",
+      },
+      502
+    );
+  }
+
+  return jsonResponse(
+    { error: publicErrorMessage(err, fallback) },
+    err instanceof UserError ? 400 : 502
+  );
+}
+
 function clampNumberParam(
   raw: string | null,
   fallback: number,
@@ -263,12 +320,11 @@ async function routeRequest(
 
   // 2. Main Explore endpoint
   if (pathname === "/api/explore" && req.method === "POST") {
-    const limit = isRateLimited(req, server, "explore", 10);
+    const limit = isRateLimited(req, server, "explore", EXPLORE_RATE_LIMIT);
     if (limit.limited) {
-      return jsonResponse(
-        { error: "Too many explore requests. Please wait a minute and try again." },
-        429,
-        { "Retry-After": String(limit.retryAfter) }
+      return appRateLimitResponse(
+        "Too many explore requests. Please wait a minute and try again.",
+        limit.retryAfter
       );
     }
 
@@ -285,21 +341,17 @@ async function routeRequest(
       const result = await exploreBandcamp(body);
       return jsonResponse(result);
     } catch (err) {
-      return jsonResponse(
-        { error: publicErrorMessage(err, "Failed to explore Bandcamp link.") },
-        err instanceof UserError ? 400 : 502
-      );
+      return bandcampErrorResponse(err, "Failed to explore Bandcamp link.");
     }
   }
 
   // 3. Progressive Details (Tags & Full Album Tracklists) endpoint
   if (pathname === "/api/details" && req.method === "POST") {
-    const limit = isRateLimited(req, server, "details", 120);
+    const limit = isRateLimited(req, server, "details", DETAILS_RATE_LIMIT);
     if (limit.limited) {
-      return jsonResponse(
-        { error: "Too many detail requests. Please wait a minute and try again." },
-        429,
-        { "Retry-After": String(limit.retryAfter) }
+      return appRateLimitResponse(
+        "Too many detail requests. Please wait a minute and try again.",
+        limit.retryAfter
       );
     }
 
@@ -315,21 +367,17 @@ async function routeRequest(
       const result = await fetchBatchReleaseDetails(body);
       return jsonResponse(result);
     } catch (err) {
-      return jsonResponse(
-        { error: publicErrorMessage(err, "Failed to fetch release details.") },
-        err instanceof UserError ? 400 : 502
-      );
+      return bandcampErrorResponse(err, "Failed to fetch release details.");
     }
   }
 
   // 4. Bandcamp Search helper endpoint
   if (pathname === "/api/search" && req.method === "GET") {
-    const limit = isRateLimited(req, server, "search", 60);
+    const limit = isRateLimited(req, server, "search", SEARCH_RATE_LIMIT);
     if (limit.limited) {
-      return jsonResponse(
-        { results: [], error: "Too many search requests. Please slow down." },
-        429,
-        { "Retry-After": String(limit.retryAfter) }
+      return appRateLimitResponse(
+        "Too many search requests. Please slow down.",
+        limit.retryAfter
       );
     }
 
@@ -344,19 +392,24 @@ async function routeRequest(
       const results = await searchBandcampReleases(q);
       return jsonResponse({ results, mockMode: false });
     } catch (err) {
+      if (err instanceof BandcampRateLimitError || err instanceof BandcampUpstreamError) {
+        return bandcampErrorResponse(err, "Failed to search Bandcamp.");
+      }
       publicErrorMessage(err, "Failed to search Bandcamp.");
-      return jsonResponse({ results: [], mockMode: false }, 200);
+      return jsonResponse(
+        { results: [], mockMode: false, error: "Failed to search Bandcamp." },
+        502
+      );
     }
   }
 
   // 5. Offline Mock WAV Audio generator (supports Range requests for instant +30s/-15s seeking)
   if (pathname === "/api/mock-audio" && req.method === "GET") {
-    const limit = isRateLimited(req, server, "mock-audio", 300);
+    const limit = isRateLimited(req, server, "mock-audio", MOCK_AUDIO_RATE_LIMIT);
     if (limit.limited) {
-      return jsonResponse(
-        { error: "Too many audio requests. Please wait a moment." },
-        429,
-        { "Retry-After": String(limit.retryAfter) }
+      return appRateLimitResponse(
+        "Too many audio requests. Please wait a moment.",
+        limit.retryAfter
       );
     }
 
@@ -401,12 +454,12 @@ async function routeRequest(
 
   // 6. Frontend Static Assets
   if (pathname === "/app.js") {
-    const limit = isRateLimited(req, server, "app-js", 120);
+    const limit = isRateLimited(req, server, "app-js", APP_JS_RATE_LIMIT);
     if (limit.limited) {
-      return new Response("Too Many Requests", {
-        status: 429,
-        headers: { "Retry-After": String(limit.retryAfter) },
-      });
+      return appRateLimitResponse(
+        "Too many asset requests. Please wait a moment.",
+        limit.retryAfter
+      );
     }
 
     const js = await getFrontendJs();

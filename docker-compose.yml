@@ -1,6 +1,8 @@
 services:
   bc-like2like:
     build: .
+    env_file:
+      - .env
     restart: unless-stopped
     read_only: true
     tmpfs:

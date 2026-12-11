@@ -35,7 +35,7 @@ export const DEFAULT_SEARCH_CORE: SearchCore = {
   url: "",
   sortOrder: "most_shared",
   supporterMode: "recent",
-  fanCount: 30,
+  fanCount: 15,
   freshnessCount: 30,
   maxResults: 80,
   mock: false,

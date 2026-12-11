@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { clearBandcampCaches } from "./bandcamp";
+import { clearBandcampCaches, resetOutboundLimiterForTests } from "./bandcamp";
 import { handleRequest, resetRateLimitsForTests, type RequestServer } from "./server";
 import {
   collectorCalls,
@@ -38,9 +38,12 @@ function exploreBody(fanCount: number) {
 
 beforeEach(() => {
   clearBandcampCaches();
+  resetOutboundLimiterForTests();
   resetRateLimitsForTests();
   state.calls = [];
   state.failAllRequests = false;
+  state.statusOverride = undefined;
+  state.retryAfter = undefined;
   globalThis.fetch = createBandcampFetchMock(state) as typeof fetch;
 });
 
@@ -204,6 +207,26 @@ describe("cached API endpoints", () => {
 });
 
 describe("rate limiting", () => {
+  test("relays Bandcamp throttling as a structured 429", async () => {
+    resetOutboundLimiterForTests({ rateLimitCooldownMs: 5000 });
+    state.statusOverride = 429;
+    state.retryAfter = "3";
+
+    const response = await handleRequest(
+      new Request("http://localhost/api/search?q=dub"),
+      stubServer,
+      false
+    );
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get("Retry-After")).toBe("3");
+    expect(await response.json()).toMatchObject({
+      code: "BANDCAMP_RATE_LIMITED",
+      source: "bandcamp",
+      retryAfterSeconds: 3,
+    });
+  });
+
   test("rejects explore requests over the per-IP limit with Retry-After", async () => {
     for (let i = 0; i < 10; i++) {
       const res = await handleRequest(

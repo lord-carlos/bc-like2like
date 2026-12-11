@@ -7,6 +7,8 @@ export interface RecordedCall {
 export interface BandcampFetchState {
   calls: RecordedCall[];
   failAllRequests: boolean;
+  statusOverride?: number;
+  retryAfter?: string;
 }
 
 export const collectorsFixture = [
@@ -112,6 +114,12 @@ export function createBandcampFetchMock(state: BandcampFetchState) {
 
     if (state.failAllRequests) {
       return new Response("upstream failure", { status: 500 });
+    }
+    if (state.statusOverride) {
+      return new Response("upstream response", {
+        status: state.statusOverride,
+        headers: state.retryAfter ? { "Retry-After": state.retryAfter } : undefined,
+      });
     }
 
     if (url.includes("/api/tralbumcollectors/")) {

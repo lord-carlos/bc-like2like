@@ -6,6 +6,7 @@ import {
   fetchReleaseCollectors,
   getBandcampCacheStats,
   parseBandcampReleasePage,
+  resetOutboundLimiterForTests,
   searchBandcampReleases,
 } from "./bandcamp";
 import {
@@ -22,8 +23,11 @@ const state: BandcampFetchState = { calls: [], failAllRequests: false };
 
 beforeEach(() => {
   clearBandcampCaches();
+  resetOutboundLimiterForTests();
   state.calls = [];
   state.failAllRequests = false;
+  state.statusOverride = undefined;
+  state.retryAfter = undefined;
   globalThis.fetch = createBandcampFetchMock(state) as typeof fetch;
 });
 
@@ -109,11 +113,15 @@ describe("Bandcamp low-level caches", () => {
     expect(pageCalls(state.calls)).toHaveLength(1);
   });
 
-  test("does not cache failed collector requests", async () => {
+  test("surfaces and does not cache failed collector requests", async () => {
     state.failAllRequests = true;
 
-    expect(await fetchReleaseCollectors("artist.bandcamp.com", "a", 1)).toEqual([]);
-    expect(await fetchReleaseCollectors("artist.bandcamp.com", "a", 1)).toEqual([]);
+    await expect(fetchReleaseCollectors("artist.bandcamp.com", "a", 1)).rejects.toThrow(
+      "Bandcamp is temporarily unavailable"
+    );
+    await expect(fetchReleaseCollectors("artist.bandcamp.com", "a", 1)).rejects.toThrow(
+      "Bandcamp is temporarily unavailable"
+    );
     expect(collectorCalls(state.calls)).toHaveLength(2);
   });
 

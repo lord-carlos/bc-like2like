@@ -82,8 +82,8 @@
           <div class="option-group">
             <label for="fan-count-select" title="How many supporter profiles to inspect">Supporters Checked</label>
             <select id="fan-count-select">
-              <option value="15">Fast (15 buyers)</option>
-              <option value="30" selected>Balanced (30 buyers)</option>
+              <option value="15" selected>Fast (15 buyers)</option>
+              <option value="30">Balanced (30 buyers)</option>
               <option value="60">Deep (60 buyers)</option>
             </select>
           </div>
@@ -115,7 +115,7 @@
     <section id="seed-banner" class="seed-banner hidden"></section>
 
     <!-- Error / Loading state -->
-    <div id="status-message" class="status-message hidden"></div>
+    <div id="status-message" class="status-message hidden" aria-live="polite" aria-atomic="true"></div>
 
     <!-- Filter Bar (Tags, Total Tracks, Search) -->
     <section id="filter-section" class="filter-section hidden">
