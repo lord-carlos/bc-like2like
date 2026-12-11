@@ -184,6 +184,28 @@ describe("cached API endpoints", () => {
     expect(text).toContain(":root");
   });
 
+  test("serves icon.svg and favicon routes with image/svg+xml and ETag support", async () => {
+    const iconRes = await handleRequest(
+      new Request("http://localhost/icon.svg"),
+      stubServer,
+      false
+    );
+    expect(iconRes.status).toBe(200);
+    expect(iconRes.headers.get("Content-Type")).toBe("image/svg+xml; charset=utf-8");
+    const etag = iconRes.headers.get("ETag");
+    expect(etag).toBeTruthy();
+    expect(await iconRes.text()).toContain("<svg");
+
+    const faviconRes = await handleRequest(
+      new Request("http://localhost/favicon.ico", {
+        headers: { "If-None-Match": etag! },
+      }),
+      stubServer,
+      false
+    );
+    expect(faviconRes.status).toBe(304);
+  });
+
   test("repeated /api/search requests hit the search cache", async () => {
     const first = await handleRequest(
       new Request("http://localhost/api/search?q=dub"),

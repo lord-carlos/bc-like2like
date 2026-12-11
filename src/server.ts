@@ -207,7 +207,7 @@ async function maybeCompress(req: Request, res: Response): Promise<Response> {
   if (!acceptEncoding.includes("gzip")) return res;
 
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
-  if (!/^(text\/|application\/(json|javascript|xml))/.test(contentType)) return res;
+  if (!/^(text\/|application\/(json|javascript|xml)|image\/svg\+xml)/.test(contentType)) return res;
 
   const body = new Uint8Array(await res.arrayBuffer());
   const headers = new Headers(res.headers);
@@ -469,6 +469,11 @@ async function routeRequest(
   if (pathname === "/styles.css") {
     const css = await Bun.file(join(PUBLIC_DIR, "styles.css")).text();
     return staticResponse(req, css, "text/css; charset=utf-8");
+  }
+
+  if (pathname === "/icon.svg" || pathname === "/favicon.svg" || pathname === "/favicon.ico") {
+    const svg = await Bun.file(join(PUBLIC_DIR, "icon.svg")).text();
+    return staticResponse(req, svg, "image/svg+xml; charset=utf-8");
   }
 
   if (pathname === "/" || pathname === "/index.html") {

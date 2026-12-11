@@ -1,4 +1,4 @@
-# BC Like2Like
+# <img src="public/icon.svg" alt="BC Like2Like icon" width="28" height="28" align="top" /> BC Like2Like
 
 Discover Bandcamp tracks and albums bought by the same people who supported a release you love.
 
