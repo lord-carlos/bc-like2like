@@ -30,6 +30,12 @@ import {
   type TableSortColumn,
   type TableSortState,
 } from "../src/tableSort";
+import {
+  detailsRequireReconcile,
+  mergeReleaseDetails,
+  releasesNeedingDetails,
+  type DetailsRenderContext,
+} from "../src/detailsRender";
 
 // --- Application State ---
 let allReleases: DiscoveredRelease[] = [];
@@ -99,6 +105,15 @@ let tableSort: TableSortState = defaultTableSortFor(DEFAULT_SEARCH_CORE.sortOrde
 // Progressive background details cancellation token
 let detailsLoadGeneration = 0;
 
+// A failed details batch leaves the rest of the tags/tracklists unloaded. Keep
+// the captured generation and mode so Retry continues only the remaining work
+// and cannot restart a stale search.
+interface DetailsRetryState {
+  generation: number;
+  mockMode: boolean;
+}
+let detailsRetryState: DetailsRetryState | null = null;
+
 // In-flight explore/details requests. A new search, cached restoration, or
 // empty-state transition aborts the previous pair so stale responses cannot
 // populate the table.
@@ -117,6 +132,7 @@ function beginRequestGeneration(): number {
   exploreAbortController = null;
   detailsAbortController?.abort();
   detailsAbortController = null;
+  hideDetailsRetry();
   return detailsLoadGeneration;
 }
 
@@ -195,6 +211,7 @@ const maxTracksInput = document.getElementById("max-tracks-input") as HTMLInputE
 const minSharedSelect = document.getElementById("min-shared-select") as HTMLSelectElement;
 const visibleCountBadge = document.getElementById("visible-count-badge") as HTMLSpanElement;
 const tagProgressBadge = document.getElementById("tag-progress-badge") as HTMLSpanElement;
+const retryDetailsBtn = document.getElementById("retry-details-btn") as HTMLButtonElement;
 const clearFiltersBtn = document.getElementById("clear-filters-btn") as HTMLButtonElement;
 
 const tagModeOrBtn = document.getElementById("tag-mode-or") as HTMLButtonElement;
@@ -462,6 +479,16 @@ function hideStatus() {
   statusMessage.removeAttribute("role");
 }
 
+function showDetailsRetry(generation: number, mockMode: boolean) {
+  detailsRetryState = { generation, mockMode };
+  retryDetailsBtn.classList.remove("hidden");
+}
+
+function hideDetailsRetry() {
+  detailsRetryState = null;
+  retryDetailsBtn.classList.add("hidden");
+}
+
 function describeRetry(event: ApiRetryEvent): string {
   const seconds = Math.max(1, Math.ceil(event.delayMs / 1000));
   if (event.error instanceof Error && "source" in event.error && event.error.source === "bandcamp") {
@@ -621,6 +648,18 @@ loadMockDemoBtn.addEventListener("click", () => {
   isMockMode = true;
   mockCheckbox.checked = true;
   runExplore();
+});
+
+retryDetailsBtn.addEventListener("click", () => {
+  const retry = detailsRetryState;
+  if (!retry) return;
+  // A new search owns a different generation; never resume its stale work.
+  if (retry.generation !== detailsLoadGeneration) {
+    hideDetailsRetry();
+    return;
+  }
+  hideDetailsRetry();
+  void loadProgressiveDetails(retry.generation, retry.mockMode);
 });
 
 // --- Search Box Autocomplete (when typing non-URL text) ---
@@ -942,8 +981,38 @@ function renderSeedBanner(data: ExploreResponse) {
 }
 
 // --- Progressive Background Loader for Tags & Full Album Tracklists ---
+function currentDetailsRenderContext(): DetailsRenderContext {
+  return {
+    query: searchQueryText,
+    tags: Array.from(selectedTags),
+    minTracks: minTracksFilter,
+    maxTracks: maxTracksFilter,
+    sortColumn: tableSort.column,
+  };
+}
+
+/**
+ * Common path: no details-dependent filters or sort, so the row order and
+ * membership are stable. Paint only the rows from this batch (plus the tag
+ * cloud) instead of rebuilding the whole tbody.
+ */
+function renderDetailsBatchInPlace(batch: readonly DiscoveredRelease[]) {
+  withPreservedFocus(() => {
+    for (const rel of batch) updateRowDetailsInPlace(rel);
+    renderTagCloud();
+  });
+}
+
 async function loadProgressiveDetails(gen: number, mockMode: boolean) {
-  const pending = allReleases.filter((r) => !r.detailsLoaded);
+  hideDetailsRetry();
+
+  // A retry (or any later load) must never leave a duplicate details loop
+  // running. New searches also abort this controller through
+  // beginRequestGeneration().
+  detailsAbortController?.abort();
+  detailsAbortController = null;
+
+  const pending = releasesNeedingDetails(allReleases);
   if (pending.length === 0) {
     tagProgressBadge.classList.remove("is-loading");
     tagProgressBadge.classList.add("hidden");
@@ -955,11 +1024,12 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
   detailsAbortController = controller;
 
   const batchSize = 20;
-  let loadedCount = allReleases.length - pending.length;
+  const total = allReleases.length;
+  let loadedCount = total - pending.length;
   let stoppedEarly = false;
   tagProgressBadge.classList.remove("hidden");
   tagProgressBadge.classList.add("is-loading");
-  tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})…`;
+  tagProgressBadge.textContent = `Loading tags (${loadedCount}/${total})…`;
 
   try {
     for (let i = 0; i < pending.length; i += batchSize) {
@@ -978,7 +1048,7 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
           timeoutMs: DETAILS_TIMEOUT_MS,
           onRetry: (event) => {
             if (gen === detailsLoadGeneration && !controller.signal.aborted) {
-              tagProgressBadge.textContent = `Retrying tags (${loadedCount}/${allReleases.length})…`;
+              tagProgressBadge.textContent = `Retrying tags (${loadedCount}/${total})…`;
               showStatus(describeRetry(event), "warning");
             }
           },
@@ -987,25 +1057,20 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
         if (gen !== detailsLoadGeneration || controller.signal.aborted) return;
 
         for (const rel of slice) {
-          const d = data.details?.[rel.key];
-          if (d) {
-            rel.tags = d.tags || [];
-            if (Array.isArray(d.tracks) && d.tracks.length > 0) {
-              rel.tracks = d.tracks;
-            }
-            if (d.numStreamableTracks) {
-              rel.numStreamableTracks = d.numStreamableTracks;
-            }
-          }
-          rel.detailsLoaded = true;
+          mergeReleaseDetails(rel, data.details?.[rel.key]);
           loadedCount++;
         }
 
-        tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})…`;
-        // Render intermediate batches so tags appear progressively, coalescing
-        // bursts into one frame. The final batch is rendered once after the loop.
+        tagProgressBadge.textContent = `Loading tags (${loadedCount}/${total})…`;
+        // The last batch is followed by the final accurate render below.
         if (i + batchSize < pending.length) {
-          scheduleFiltersRender({ rebuildTagCloud: true });
+          if (detailsRequireReconcile(currentDetailsRenderContext())) {
+            // Active filters/sort can change membership or order as details
+            // arrive; coalesce those into a throttled full reconcile.
+            scheduleFiltersRender({ rebuildTagCloud: true });
+          } else {
+            renderDetailsBatchInPlace(slice);
+          }
         }
       } catch (error) {
         if (gen !== detailsLoadGeneration || controller.signal.aborted || isAbortError(error)) {
@@ -1021,9 +1086,18 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
     }
 
     if (gen === detailsLoadGeneration) {
-      tagProgressBadge.classList.remove("is-loading");
-      tagProgressBadge.classList.add("hidden");
-      if (!stoppedEarly) hideStatus();
+      if (stoppedEarly) {
+        tagProgressBadge.classList.remove("is-loading");
+        tagProgressBadge.textContent = `Tags incomplete (${loadedCount}/${total})`;
+        showDetailsRetry(gen, mockMode);
+      } else {
+        tagProgressBadge.classList.remove("is-loading");
+        tagProgressBadge.classList.add("hidden");
+        hideStatus();
+        hideDetailsRetry();
+      }
+      // Always finish with one accurate render, including after a failure, so
+      // every successfully loaded detail and the Retry action are reflected.
       applyFiltersAndRender({ rebuildTagCloud: true });
     }
   } finally {
@@ -1156,12 +1230,14 @@ function applyFiltersAndRender(options: RenderOptions = {}) {
     minSharedBuyers > 1;
   clearFiltersBtn.classList.toggle("hidden", !hasActiveFilter);
 
-  renderActiveFilterChips();
+  withPreservedFocus(() => {
+    renderActiveFilterChips();
 
-  if (rebuildTagCloud) {
-    renderTagCloud();
-  }
-  renderTableRows();
+    if (rebuildTagCloud) {
+      renderTagCloud();
+    }
+    renderTableRows();
+  });
 
   // Keep the current history entry's filter snapshot up to date without adding
   // extra Back/Forward stops for every filter tweak.
@@ -1245,6 +1321,32 @@ function toggleTagFilter(tag: string) {
   applyUserFilterChange({ rebuildTagCloud: true });
 }
 
+function hasMultipleTracks(rel: DiscoveredRelease): boolean {
+  return rel.numStreamableTracks > 1 || rel.tracks.length > 1;
+}
+
+function rowTagsHtml(rel: DiscoveredRelease): string {
+  if (!rel.detailsLoaded) return `<span class="muted-hint">loading...</span>`;
+  if (rel.tags.length === 0) return `<span class="muted-hint">—</span>`;
+  return rel.tags
+    .slice(0, 6)
+    .map((t) => {
+      const sel = selectedTags.has(t) ? "selected" : "";
+      return `<span class="tag-pill ${sel}" data-row-tag="${escapeHtml(t)}">${escapeHtml(t)}</span>`;
+    })
+    .join("");
+}
+
+function tracksCountHtml(rel: DiscoveredRelease): string {
+  return `<span class="tracks-count-pill">${rel.numStreamableTracks}<span class="tracks-word"> ${rel.numStreamableTracks === 1 ? "track" : "tracks"}</span></span>`;
+}
+
+function expandTracksButtonHtml(rel: DiscoveredRelease, isExpanded: boolean): string {
+  return `<button type="button" class="expand-tracks-btn" data-expand-key="${escapeHtml(rel.key)}" title="View and switch between all tracks on this album">
+    ${isExpanded ? "▾ Hide tracks" : `▸ ${rel.numStreamableTracks} tracks`}
+  </button>`;
+}
+
 function releaseRowHtml(rel: DiscoveredRelease): string {
   const activeTrack = getActiveTrackForRelease(rel);
   const isRowPlaying = playingReleaseKey === rel.key;
@@ -1262,20 +1364,6 @@ function releaseRowHtml(rel: DiscoveredRelease): string {
   const supporterNamesTooltip = rel.sharedSupporters
     .map((s) => s.name || s.username)
     .join(", ");
-
-  const hasMultipleTracks = rel.numStreamableTracks > 1 || rel.tracks.length > 1;
-
-  const tagsHtml = !rel.detailsLoaded
-    ? `<span class="muted-hint">loading...</span>`
-    : rel.tags.length === 0
-    ? `<span class="muted-hint">—</span>`
-    : rel.tags
-        .slice(0, 6)
-        .map((t) => {
-          const sel = selectedTags.has(t) ? "selected" : "";
-          return `<span class="tag-pill ${sel}" data-row-tag="${escapeHtml(t)}">${escapeHtml(t)}</span>`;
-        })
-        .join("");
 
   return `
     <tr class="release-row ${isRowPlaying ? "playing" : ""} ${isExpanded ? "expanded" : ""}" data-key="${escapeHtml(rel.key)}">
@@ -1299,13 +1387,7 @@ function releaseRowHtml(rel: DiscoveredRelease): string {
         </div>
         <div class="active-track-sub">
           <span>♪ ${escapeHtml(activeTrack?.title || rel.title)}</span>
-          ${
-            hasMultipleTracks
-              ? `<button type="button" class="expand-tracks-btn" data-expand-key="${escapeHtml(rel.key)}" title="View and switch between all tracks on this album">
-                  ${isExpanded ? "▾ Hide tracks" : `▸ ${rel.numStreamableTracks} tracks`}
-                </button>`
-              : ""
-          }
+          ${hasMultipleTracks(rel) ? expandTracksButtonHtml(rel, isExpanded) : ""}
         </div>
       </td>
       <td class="col-artist">
@@ -1318,13 +1400,13 @@ function releaseRowHtml(rel: DiscoveredRelease): string {
         </span>
       </td>
       <td class="col-tracks">
-        <span class="tracks-count-pill">${rel.numStreamableTracks}<span class="tracks-word"> ${rel.numStreamableTracks === 1 ? "track" : "tracks"}</span></span>
+        ${tracksCountHtml(rel)}
       </td>
       <td class="col-duration">
         ${formatDuration(activeTrack?.duration || 0)}
       </td>
       <td class="col-tags">
-        <div class="row-tags">${tagsHtml}</div>
+        <div class="row-tags">${rowTagsHtml(rel)}</div>
       </td>
       <td class="col-link">
         <a href="${escapeHtml(safeLinkUrl(rel.itemUrl))}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">
@@ -1335,7 +1417,7 @@ function releaseRowHtml(rel: DiscoveredRelease): string {
   `;
 }
 
-function albumDrawerRowHtml(rel: DiscoveredRelease): string {
+function albumTracklistHtml(rel: DiscoveredRelease): string {
   const currentIdx = activeTrackIndexByRelease.get(rel.key) ?? 0;
   const isRowPlaying = playingReleaseKey === rel.key;
   const trackButtonsHtml = rel.tracks
@@ -1348,16 +1430,19 @@ function albumDrawerRowHtml(rel: DiscoveredRelease): string {
     })
     .join("");
 
+  return `${trackButtonsHtml}${
+    !rel.detailsLoaded && rel.tracks.length < rel.numStreamableTracks
+      ? `<span class="muted-hint" style="align-self:center;">Loading full album tracklist...</span>`
+      : ""
+  }`;
+}
+
+function albumDrawerRowHtml(rel: DiscoveredRelease): string {
   return `
     <tr class="album-tracks-drawer-row" data-drawer-key="${escapeHtml(rel.key)}">
       <td colspan="10">
         <div class="album-tracklist">
-          ${trackButtonsHtml}
-          ${
-            !rel.detailsLoaded && rel.tracks.length < rel.numStreamableTracks
-              ? `<span class="muted-hint" style="align-self:center;">Loading full album tracklist...</span>`
-              : ""
-          }
+          ${albumTracklistHtml(rel)}
         </div>
       </td>
     </tr>
@@ -1396,6 +1481,97 @@ function drawerRowElement(key: string): HTMLTableRowElement | null {
   return resultsTbody.querySelector<HTMLTableRowElement>(
     `.album-tracks-drawer-row[data-drawer-key="${CSS.escape(key)}"]`
   );
+}
+
+/**
+ * Stable selector for the currently focused control, used to put keyboard
+ * focus back after a targeted details update replaces part of a row.
+ */
+function focusSelectorFor(el: HTMLElement): string | null {
+  if (el.id) return `#${CSS.escape(el.id)}`;
+
+  const attributes = [
+    "data-play-key",
+    "data-mark-key",
+    "data-expand-key",
+    "data-subtrack-key",
+    "data-subtrack-idx",
+    "data-row-tag",
+    "data-tag",
+    "data-filter-kind",
+  ];
+  const parts = [el.tagName.toLowerCase()];
+  for (const attribute of attributes) {
+    const value = el.getAttribute(attribute);
+    if (value !== null) parts.push(`[${attribute}="${CSS.escape(value)}"]`);
+  }
+  if (parts.length === 1) return null;
+
+  const row = el.closest<HTMLElement>(".release-row[data-key]");
+  if (row?.dataset.key) {
+    return `.release-row[data-key="${CSS.escape(row.dataset.key)}"] ${parts.join("")}`;
+  }
+  return parts.join("");
+}
+
+function withPreservedFocus(update: () => void) {
+  const active = document.activeElement as HTMLElement | null;
+  const selector = active && active !== document.body ? focusSelectorFor(active) : null;
+
+  update();
+
+  if (selector && document.activeElement !== active) {
+    document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+  }
+}
+
+/** Repaint one release's details-dependent cells without replacing its row. */
+function updateRowDetailsInPlace(rel: DiscoveredRelease) {
+  const row = releaseRowElement(rel.key);
+  if (!row) return;
+
+  const tagsEl = row.querySelector<HTMLElement>(".col-tags .row-tags");
+  if (tagsEl) tagsEl.innerHTML = rowTagsHtml(rel);
+
+  const tracksEl = row.querySelector<HTMLElement>(".col-tracks");
+  if (tracksEl) tracksEl.innerHTML = tracksCountHtml(rel);
+
+  const activeTrack = getActiveTrackForRelease(rel);
+  const subtitle = row.querySelector<HTMLElement>(".active-track-sub > span");
+  if (subtitle) subtitle.textContent = `♪ ${activeTrack?.title || rel.title}`;
+
+  const subtitleRow = row.querySelector<HTMLElement>(".active-track-sub");
+  if (subtitleRow) {
+    const expandBtn = subtitleRow.querySelector<HTMLButtonElement>(".expand-tracks-btn");
+    if (hasMultipleTracks(rel)) {
+      if (!expandBtn) {
+        subtitleRow.insertAdjacentHTML(
+          "beforeend",
+          expandTracksButtonHtml(rel, expandedAlbumKeys.has(rel.key))
+        );
+      } else {
+        expandBtn.textContent = expandedAlbumKeys.has(rel.key)
+          ? "▾ Hide tracks"
+          : `▸ ${rel.numStreamableTracks} tracks`;
+      }
+    } else if (expandBtn) {
+      expandBtn.remove();
+    }
+  }
+
+  const durationCell = row.querySelector<HTMLElement>(".col-duration");
+  if (durationCell) durationCell.textContent = formatDuration(activeTrack?.duration || 0);
+
+  updateDrawerContents(rel);
+}
+
+/** Refresh an already-expanded drawer's tracklist without collapsing it. */
+function updateDrawerContents(rel: DiscoveredRelease) {
+  const drawer = drawerRowElement(rel.key);
+  if (!drawer) return;
+  const tracklist = drawer.querySelector<HTMLElement>(".album-tracklist");
+  if (!tracklist) return;
+  tracklist.innerHTML = albumTracklistHtml(rel);
 }
 
 function updateDrawerActiveState(rel: DiscoveredRelease) {
