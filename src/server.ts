@@ -1,5 +1,15 @@
 import { join } from "path";
 import {
+  MAX_DETAILS_BODY_BYTES,
+  MAX_EXPLORE_BODY_BYTES,
+  PayloadTooLargeError,
+  RequestValidationError,
+  readLimitedJsonBody,
+  validateDetailsRequest,
+  validateExploreRequest,
+} from "./apiValidation";
+import { parseTrustedProxies, resolveClientIp, type RequestServer } from "./clientIp";
+import {
   BandcampRateLimitError,
   BandcampUpstreamError,
   exploreBandcamp,
@@ -32,6 +42,25 @@ const cliPort =
 const PORT = cliPort || Number(process.env.PORT || 3000);
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const MAX_BODY_BYTES = 1_000_000;
+
+interface BandcampCallOptions {
+  signal: AbortSignal;
+}
+// The Bandcamp/outbound work adds these optional options in its integration
+// branch. These call-site types keep this branch independently type-checkable
+// while forwarding cancellation immediately when the new signatures land.
+type ExploreBandcampFn = (
+  request: ExploreRequest,
+  options: BandcampCallOptions
+) => ReturnType<typeof exploreBandcamp>;
+type DetailsBandcampFn = (
+  request: DetailsRequest,
+  options: BandcampCallOptions
+) => ReturnType<typeof fetchBatchReleaseDetails>;
+type SearchBandcampFn = (
+  query: string,
+  options: BandcampCallOptions
+) => ReturnType<typeof searchBandcampReleases>;
 
 // --- Frontend bundle cache (avoid rebuilding on every request in production) ---
 let cachedFrontendJs: Promise<string> | null = null;
@@ -76,25 +105,38 @@ const DETAILS_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_DETAILS", 120);
 const SEARCH_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_SEARCH", 60);
 const MOCK_AUDIO_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_MOCK_AUDIO", 300);
 const APP_JS_RATE_LIMIT = readPositiveIntEnv("API_RATE_LIMIT_APP_JS", 120);
-const MAX_TRACKED_CLIENTS = 10_000;
+let maxTrackedClients = readPositiveIntEnv("API_RATE_LIMIT_MAX_CLIENTS", 10_000);
+const TRUSTED_PROXIES = parseTrustedProxies(process.env.API_TRUSTED_PROXIES);
 interface RateBucket {
   count: number;
   resetAt: number;
 }
 const rateBuckets = new Map<string, RateBucket>();
 
-export interface RequestServer {
-  requestIP(req: Request): { address: string } | null;
+export type { RequestServer } from "./clientIp";
+
+function pruneRateBuckets(now: number): void {
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt <= now) rateBuckets.delete(key);
+  }
 }
 
-function getClientIp(req: Request, server: RequestServer): string {
-  // Behind Traefik the real client is the last hop appended to X-Forwarded-For.
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const parts = forwarded.split(",").map((p) => p.trim()).filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
+function makeRoomForRateBucket(now: number): void {
+  if (rateBuckets.size < maxTrackedClients) return;
+  pruneRateBuckets(now);
+  if (rateBuckets.size < maxTrackedClients) return;
+
+  // A flood of distinct identities must not grow the map without bound. Evict
+  // the earliest-expiring active bucket; its owner then restarts at count zero.
+  let oldestKey: string | null = null;
+  let oldestResetAt = Infinity;
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt < oldestResetAt) {
+      oldestResetAt = bucket.resetAt;
+      oldestKey = key;
+    }
   }
-  return server.requestIP(req)?.address || "unknown";
+  if (oldestKey !== null) rateBuckets.delete(oldestKey);
 }
 
 function isRateLimited(
@@ -104,25 +146,63 @@ function isRateLimited(
   limit: number
 ): { limited: boolean; retryAfter: number } {
   const now = Date.now();
-  const key = `${route}:${getClientIp(req, server)}`;
+  const key = `${route}:${resolveClientIp(req, server, TRUSTED_PROXIES)}`;
   let bucket = rateBuckets.get(key);
 
   if (!bucket || bucket.resetAt <= now) {
+    makeRoomForRateBucket(now);
     bucket = { count: 0, resetAt: now + RATE_WINDOW_MS };
     rateBuckets.set(key, bucket);
-
-    if (rateBuckets.size > MAX_TRACKED_CLIENTS) {
-      for (const [trackedKey, tracked] of rateBuckets) {
-        if (tracked.resetAt <= now) rateBuckets.delete(trackedKey);
-      }
-    }
   }
 
-  bucket.count++;
+  // Saturate rejected counts so a sustained attack cannot inflate a bucket.
+  bucket.count = Math.min(bucket.count + 1, limit + 1);
   if (bucket.count > limit) {
     return { limited: true, retryAfter: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
   }
   return { limited: false, retryAfter: 0 };
+}
+
+interface AdmissionState {
+  active: number;
+  maxConcurrent: number;
+  retryAfterSeconds: number;
+}
+
+const admission: AdmissionState = {
+  active: 0,
+  maxConcurrent: readPositiveIntEnv("API_MAX_CONCURRENT_REQUESTS", 64),
+  retryAfterSeconds: readPositiveIntEnv("API_OVERLOAD_RETRY_AFTER_SECONDS", 1),
+};
+
+export function getAdmissionStatsForTests(): Readonly<AdmissionState> {
+  return { ...admission };
+}
+
+export function updateAdmissionOptionsForTests(options: Partial<AdmissionState>): void {
+  if (options.maxConcurrent !== undefined) {
+    admission.maxConcurrent = Math.max(1, Math.floor(options.maxConcurrent));
+  }
+  if (options.retryAfterSeconds !== undefined) {
+    admission.retryAfterSeconds = Math.max(1, Math.floor(options.retryAfterSeconds));
+  }
+}
+
+export function resetAdmissionForTests(): void {
+  admission.active = 0;
+}
+
+function admissionResponse(): Response {
+  return jsonResponse(
+    {
+      error: "Server is busy. Please wait a moment and try again.",
+      code: "APP_OVERLOADED",
+      source: "app",
+      retryAfterSeconds: admission.retryAfterSeconds,
+    },
+    503,
+    { "Retry-After": String(admission.retryAfterSeconds) }
+  );
 }
 
 // --- Security headers ---
@@ -304,6 +384,35 @@ export function resetRateLimitsForTests(): void {
   rateBuckets.clear();
 }
 
+export function getRateBucketStatsForTests(): {
+  size: number;
+  maxClients: number;
+  buckets: Array<{ count: number; resetAt: number }>;
+} {
+  return {
+    size: rateBuckets.size,
+    maxClients: maxTrackedClients,
+    buckets: Array.from(rateBuckets.values(), (bucket) => ({ ...bucket })),
+  };
+}
+
+export function updateRateLimitOptionsForTests(options: { maxClients: number }): void {
+  maxTrackedClients = Math.max(1, Math.floor(options.maxClients));
+}
+
+function requestErrorResponse(err: unknown): Response | null {
+  if (err instanceof PayloadTooLargeError) {
+    return jsonResponse(
+      { error: err.message, code: "PAYLOAD_TOO_LARGE", source: "app" },
+      413
+    );
+  }
+  if (err instanceof RequestValidationError) {
+    return jsonResponse({ error: err.message, code: "INVALID_REQUEST", source: "app" }, 400);
+  }
+  return null;
+}
+
 async function routeRequest(
   req: Request,
   server: RequestServer,
@@ -334,7 +443,7 @@ async function routeRequest(
     }
 
     try {
-      const body = (await req.json()) as ExploreRequest;
+      const body = validateExploreRequest(await readLimitedJsonBody(req, MAX_EXPLORE_BODY_BYTES));
       const useMock = Boolean(mockMode || body.mock || url.searchParams.get("mock") === "1");
 
       if (useMock) {
@@ -343,10 +452,10 @@ async function routeRequest(
         return jsonResponse(buildMockExploreResponse(body));
       }
 
-      const result = await exploreBandcamp(body);
+      const result = await (exploreBandcamp as ExploreBandcampFn)(body, { signal: req.signal });
       return jsonResponse(result);
     } catch (err) {
-      return bandcampErrorResponse(err, "Failed to explore Bandcamp link.");
+      return requestErrorResponse(err) ?? bandcampErrorResponse(err, "Failed to explore Bandcamp link.");
     }
   }
 
@@ -361,7 +470,7 @@ async function routeRequest(
     }
 
     try {
-      const body = (await req.json()) as DetailsRequest;
+      const body = validateDetailsRequest(await readLimitedJsonBody(req, MAX_DETAILS_BODY_BYTES));
       const useMock = Boolean(mockMode || body.mock || url.searchParams.get("mock") === "1");
 
       if (useMock) {
@@ -369,10 +478,12 @@ async function routeRequest(
         return jsonResponse(buildMockDetailsResponse(body));
       }
 
-      const result = await fetchBatchReleaseDetails(body);
+      const result = await (fetchBatchReleaseDetails as DetailsBandcampFn)(body, {
+        signal: req.signal,
+      });
       return jsonResponse(result);
     } catch (err) {
-      return bandcampErrorResponse(err, "Failed to fetch release details.");
+      return requestErrorResponse(err) ?? bandcampErrorResponse(err, "Failed to fetch release details.");
     }
   }
 
@@ -394,7 +505,9 @@ async function routeRequest(
         return jsonResponse({ results: buildMockSearchResults(q), mockMode: true });
       }
 
-      const results = await searchBandcampReleases(q);
+      const results = await (searchBandcampReleases as SearchBandcampFn)(q, {
+        signal: req.signal,
+      });
       return jsonResponse({ results, mockMode: false });
     } catch (err) {
       if (err instanceof BandcampRateLimitError || err instanceof BandcampUpstreamError) {
@@ -500,7 +613,15 @@ export async function handleRequest(
   mockMode = envMockFlag,
   devMode = cliDevFlag
 ): Promise<Response> {
-  return maybeCompress(req, await routeRequest(req, server, mockMode, devMode));
+  if (admission.active >= admission.maxConcurrent) {
+    return maybeCompress(req, admissionResponse());
+  }
+  admission.active++;
+  try {
+    return await maybeCompress(req, await routeRequest(req, server, mockMode, devMode));
+  } finally {
+    admission.active--;
+  }
 }
 
 export function startServer(port = PORT) {
