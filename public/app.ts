@@ -12,6 +12,7 @@ import type {
 } from "../src/types";
 import {
   DEFAULT_FILTERS,
+  DEFAULT_SEARCH_CORE,
   normalizeFilters,
   normalizeSearchCore,
   sameSearchCore,
@@ -21,8 +22,13 @@ import {
   type FiltersState,
   type HistoryState,
   type SearchCore,
-  type TableSortColumn,
 } from "../src/searchState";
+import {
+  defaultTableSortFor,
+  sortReleasesForTable,
+  type TableSortColumn,
+  type TableSortState,
+} from "../src/tableSort";
 
 // --- Application State ---
 let allReleases: DiscoveredRelease[] = [];
@@ -86,8 +92,8 @@ let minTracksFilter: number | null = null;
 let maxTracksFilter: number | null = null;
 let minSharedBuyers = 1;
 
-let tableSortCol: TableSortColumn = "shared";
-let tableSortAsc = false;
+// `column: null` means the table keeps the server's discovery order.
+let tableSort: TableSortState = defaultTableSortFor(DEFAULT_SEARCH_CORE.sortOrder);
 
 // Progressive background details cancellation token
 let detailsLoadGeneration = 0;
@@ -223,8 +229,8 @@ function readFiltersFromDom(): FiltersState {
     minTracks: minTracksFilter,
     maxTracks: maxTracksFilter,
     minSharedBuyers,
-    sortCol: tableSortCol,
-    sortAsc: tableSortAsc,
+    sortCol: tableSort.column,
+    sortAsc: tableSort.ascending,
   });
 }
 
@@ -250,10 +256,11 @@ function syncTrackPresetButtons() {
 
 function syncSortIndicators() {
   document.querySelectorAll("th.sortable").forEach((el) => {
-    const isActive = (el as HTMLElement).dataset.sort === tableSortCol;
+    const isActive =
+      tableSort.column !== null && (el as HTMLElement).dataset.sort === tableSort.column;
     el.classList.toggle("active-sort", isActive);
     const baseText = (el.textContent || "").replace(/[↑↓]\s*$/, "").trim();
-    el.textContent = isActive ? `${baseText} ${tableSortAsc ? "↑" : "↓"}` : baseText;
+    el.textContent = isActive ? `${baseText} ${tableSort.ascending ? "↑" : "↓"}` : baseText;
   });
 }
 
@@ -278,8 +285,7 @@ function applyFiltersState(filters: FiltersState) {
   minSharedBuyers = normalized.minSharedBuyers;
   minSharedSelect.value = String(minSharedBuyers);
 
-  tableSortCol = normalized.sortCol;
-  tableSortAsc = normalized.sortAsc;
+  tableSort = { column: normalized.sortCol, ascending: normalized.sortAsc };
 
   syncTrackPresetButtons();
   syncSortIndicators();
@@ -784,11 +790,11 @@ function applyExploreResponse(
   if (filters) {
     applyFiltersState(filters);
   } else {
-    // Preserve existing behaviour for a brand-new search: clear tag filters and
-    // reset the table sort, but keep the other filter controls as they are.
+    // A brand-new search clears tag filters and returns to the natural order for
+    // the chosen discovery mode: shared-buyers for `most_shared`, otherwise the
+    // server's `newest`/`random` order. Keep the other filter controls as-is.
     selectedTags.clear();
-    tableSortCol = "shared";
-    tableSortAsc = false;
+    tableSort = defaultTableSortFor(core.sortOrder);
     syncSortIndicators();
   }
 
@@ -1076,24 +1082,13 @@ function applyFiltersAndRender(options: RenderOptions = {}) {
     return true;
   });
 
-  // Sort filtered rows if column sorting is active
-  filteredReleases.sort((a, b) => {
-    let cmp = 0;
-    if (tableSortCol === "shared") {
-      cmp = a.sharedSupportersCount - b.sharedSupportersCount || a.alsoCollectedCount - b.alsoCollectedCount;
-    } else if (tableSortCol === "title") {
-      cmp = a.title.localeCompare(b.title);
-    } else if (tableSortCol === "artist") {
-      cmp = a.artist.localeCompare(b.artist);
-    } else if (tableSortCol === "tracks") {
-      cmp = a.numStreamableTracks - b.numStreamableTracks;
-    } else if (tableSortCol === "duration") {
-      const durA = getActiveTrackForRelease(a)?.duration || 0;
-      const durB = getActiveTrackForRelease(b)?.duration || 0;
-      cmp = durA - durB;
-    }
-    return tableSortAsc ? cmp : -cmp;
-  });
+  // Sort only when the user picked a column; otherwise keep the server order
+  // (important for `newest` and `random` discovery).
+  filteredReleases = sortReleasesForTable(
+    filteredReleases,
+    tableSort,
+    (rel) => getActiveTrackForRelease(rel)?.duration || 0
+  );
 
   visibleCountBadge.textContent = `${filteredReleases.length} of ${allReleases.length} releases`;
 
@@ -1496,11 +1491,10 @@ document.querySelectorAll("th.sortable").forEach((th) => {
   th.addEventListener("click", () => {
     const col = (th as HTMLElement).dataset.sort as TableSortColumn;
     if (!col) return;
-    if (tableSortCol === col) {
-      tableSortAsc = !tableSortAsc;
+    if (tableSort.column === col) {
+      tableSort = { column: col, ascending: !tableSort.ascending };
     } else {
-      tableSortCol = col;
-      tableSortAsc = col === "title" || col === "artist";
+      tableSort = { column: col, ascending: col === "title" || col === "artist" };
     }
 
     syncSortIndicators();

@@ -161,6 +161,12 @@ describe("normalizeFilters", () => {
     expect(filters.sortCol).toBe("shared");
   });
 
+  test("preserves the explicit server-order sort sentinel", () => {
+    const filters = normalizeFilters({ sortCol: null, sortAsc: false });
+    expect(filters.sortCol).toBeNull();
+    expect(filters.sortAsc).toBe(false);
+  });
+
   test("does not share tag arrays between calls", () => {
     const a = normalizeFilters({ tags: ["dub"] });
     const b = normalizeFilters({ tags: ["dub"] });
