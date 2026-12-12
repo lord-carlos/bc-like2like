@@ -33,5 +33,18 @@ describe("index.html startup hints", () => {
     expect(retryButton).toBeDefined();
     expect(retryButton).toContain("Retry details");
     expect(retryButton).toMatch(/\bhidden\b/);
+    // A real button is keyboard-operable once Space is no longer intercepted.
+    expect(retryButton).toContain('type="button"');
+  });
+
+  test("provides a focus target after Retry and announces details progress", () => {
+    const countBadge = html.match(/<span\b[^>]*\bid="visible-count-badge"[^>]*>/s)?.[0];
+    const progressBadge = html.match(/<span\b[^>]*\bid="tag-progress-badge"[^>]*>/s)?.[0];
+
+    expect(countBadge).toBeDefined();
+    expect(countBadge).toContain('tabindex="-1"');
+    expect(progressBadge).toBeDefined();
+    expect(progressBadge).toContain('role="status"');
+    expect(progressBadge).toContain('aria-live="polite"');
   });
 });

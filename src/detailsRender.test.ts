@@ -3,6 +3,7 @@ import {
   detailsRequireReconcile,
   mergeReleaseDetails,
   releasesNeedingDetails,
+  summarizeDetailsProgress,
   type DetailsRenderContext,
 } from "./detailsRender";
 import type { DiscoveredRelease, ReleaseDetails, TrackItem } from "./types";
@@ -80,6 +81,39 @@ describe("releasesNeedingDetails", () => {
     const loaded = release({ key: "a2", detailsLoaded: true });
 
     expect(releasesNeedingDetails([pending, loaded])).toEqual([pending]);
+  });
+});
+
+describe("summarizeDetailsProgress", () => {
+  test("counts loaded and pending releases", () => {
+    const releases = [
+      release({ key: "a1", detailsLoaded: true }),
+      release({ key: "a2", detailsLoaded: false }),
+      release({ key: "a3", detailsLoaded: false }),
+    ];
+
+    expect(summarizeDetailsProgress(releases)).toEqual({
+      total: 3,
+      loaded: 1,
+      pending: 2,
+    });
+  });
+
+  test("reports no pending work after a complete load", () => {
+    const releases = [
+      release({ key: "a1", detailsLoaded: true }),
+      release({ key: "a2", detailsLoaded: true }),
+    ];
+
+    expect(summarizeDetailsProgress(releases)).toEqual({
+      total: 2,
+      loaded: 2,
+      pending: 0,
+    });
+  });
+
+  test("handles an empty result set", () => {
+    expect(summarizeDetailsProgress([])).toEqual({ total: 0, loaded: 0, pending: 0 });
   });
 });
 

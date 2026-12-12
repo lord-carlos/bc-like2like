@@ -37,6 +37,27 @@ export function releasesNeedingDetails<T extends { detailsLoaded: boolean }>(
   return releases.filter((release) => !release.detailsLoaded);
 }
 
+export interface DetailsProgressSummary {
+  total: number;
+  loaded: number;
+  pending: number;
+}
+
+/**
+ * Snapshot how much details work is complete. The UI uses `pending` both for
+ * progress labels and to decide whether a stopped load still needs a Retry
+ * action (for example after a superseding search failed).
+ */
+export function summarizeDetailsProgress<T extends { detailsLoaded: boolean }>(
+  releases: readonly T[]
+): DetailsProgressSummary {
+  let loaded = 0;
+  for (const release of releases) {
+    if (release.detailsLoaded) loaded++;
+  }
+  return { total: releases.length, loaded, pending: releases.length - loaded };
+}
+
 /**
  * Merge one `/api/details` entry into a discovered release. Empty track lists
  * are ignored so the featured track returned by `/api/explore` survives.
