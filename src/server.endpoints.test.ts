@@ -290,21 +290,54 @@ describe("rate limiting", () => {
 });
 
 describe("server routes", () => {
-  test("reports the default mock mode from /api/config", async () => {
-    const enabled = await handleRequest(
+  test("reports mock mode and developer tools from /api/config", async () => {
+    const mockEnabled = await handleRequest(
       new Request("http://localhost/api/config"),
       stubServer,
+      true,
+      false
+    );
+    expect(mockEnabled.status).toBe(200);
+    expect(await mockEnabled.json()).toEqual({
+      defaultMockMode: true,
+      devTools: true,
+    });
+
+    const devEnabled = await handleRequest(
+      new Request("http://localhost/api/config"),
+      stubServer,
+      false,
       true
     );
-    expect(enabled.status).toBe(200);
-    expect(await enabled.json()).toEqual({ defaultMockMode: true });
+    expect(devEnabled.status).toBe(200);
+    expect(await devEnabled.json()).toEqual({
+      defaultMockMode: false,
+      devTools: true,
+    });
 
     const disabled = await handleRequest(
       new Request("http://localhost/api/config"),
       stubServer,
+      false,
       false
     );
-    expect(await disabled.json()).toEqual({ defaultMockMode: false });
+    expect(disabled.status).toBe(200);
+    expect(await disabled.json()).toEqual({
+      defaultMockMode: false,
+      devTools: false,
+    });
+  });
+
+  test("server-wide mock mode exposes developer tools even outside dev mode", async () => {
+    const res = await handleRequest(
+      new Request("http://localhost/api/config"),
+      stubServer,
+      true,
+      false
+    );
+    const data = await res.json();
+    expect(data.defaultMockMode).toBe(true);
+    expect(data.devTools).toBe(true);
   });
 
   test("serves mock search results without calling Bandcamp", async () => {

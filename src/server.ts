@@ -21,6 +21,7 @@ const envMockFlag =
   process.env.MOCK_MODE === "true" ||
   process.env.MOCK_MODE === "1" ||
   cliMockFlag;
+const cliDevFlag = process.argv.includes("--dev");
 
 const portArgIdx = process.argv.indexOf("--port");
 const cliPort =
@@ -306,7 +307,8 @@ export function resetRateLimitsForTests(): void {
 async function routeRequest(
   req: Request,
   server: RequestServer,
-  mockMode: boolean
+  mockMode: boolean,
+  devMode: boolean
 ): Promise<Response> {
   const url = new URL(req.url);
   const pathname = url.pathname;
@@ -315,6 +317,9 @@ async function routeRequest(
   if (pathname === "/api/config" && req.method === "GET") {
     return jsonResponse({
       defaultMockMode: mockMode,
+      // Mock mode always exposes the developer controls, even without --dev,
+      // because the controls are how test data is toggled off/on.
+      devTools: devMode || mockMode,
     });
   }
 
@@ -492,9 +497,10 @@ async function routeRequest(
 export async function handleRequest(
   req: Request,
   server: RequestServer,
-  mockMode = envMockFlag
+  mockMode = envMockFlag,
+  devMode = cliDevFlag
 ): Promise<Response> {
-  return maybeCompress(req, await routeRequest(req, server, mockMode));
+  return maybeCompress(req, await routeRequest(req, server, mockMode, devMode));
 }
 
 export function startServer(port = PORT) {
