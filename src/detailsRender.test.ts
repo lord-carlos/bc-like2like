@@ -147,12 +147,11 @@ describe("mergeReleaseDetails", () => {
     expect(rel.detailsLoaded).toBe(true);
   });
 
-  test("marks a release loaded even when no details entry came back", () => {
+  test("keeps a release pending when no details entry came back", () => {
     const rel = release();
 
-    mergeReleaseDetails(rel, undefined);
-
-    expect(rel.detailsLoaded).toBe(true);
+    expect(mergeReleaseDetails(rel, undefined)).toBe(false);
+    expect(rel.detailsLoaded).toBe(false);
     expect(rel.tracks).toEqual([featuredTrack]);
   });
 });

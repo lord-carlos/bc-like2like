@@ -190,4 +190,61 @@ describe("TtlLruCache", () => {
     expect(cache.delete("a")).toBe(false);
     expect(cache.stats()).toMatchObject({ entries: 0, bytes: 0 });
   });
+
+  test("serves stale data while one background load refreshes it", async () => {
+    const { cache, advance } = makeCache({ ttlMs: 1_000 });
+    cache.set("key", "old", 1_000, 5_000);
+    advance(1_001);
+
+    let loads = 0;
+    let resolveLoad!: (value: string) => void;
+    const load = () => {
+      loads++;
+      return new Promise<string>((resolve) => {
+        resolveLoad = resolve;
+      });
+    };
+
+    const [first, second] = await Promise.all([
+      cache.getOrLoadStaleWhileRevalidate("key", load, 1_000, 5_000),
+      cache.getOrLoadStaleWhileRevalidate("key", load, 1_000, 5_000),
+    ]);
+    expect(first).toBe("old");
+    expect(second).toBe("old");
+    expect(loads).toBe(1);
+
+    resolveLoad("new");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cache.get("key")).toBe("new");
+  });
+
+  test("keeps stale data after a failed refresh until the stale TTL expires", async () => {
+    const { cache, advance } = makeCache({ ttlMs: 1_000 });
+    cache.set("key", "old", 1_000, 2_000);
+    advance(1_001);
+
+    await expect(
+      cache.getOrLoadStaleWhileRevalidate(
+        "key",
+        async () => {
+          throw new Error("refresh failed");
+        },
+        1_000,
+        2_000
+      )
+    ).resolves.toBe("old");
+    await Promise.resolve();
+
+    expect(cache.get("key")).toBeNull();
+    advance(2_000);
+    cache.pruneExpired();
+    expect(cache.stats().entries).toBe(0);
+  });
+
+  test("default byte estimation counts UTF-8 bytes", () => {
+    const cache = new TtlLruCache<string>({ maxBytes: 1_000 });
+    cache.set("unicode", "🎵");
+    expect(cache.stats().bytes).toBe(Buffer.byteLength('"🎵"', "utf8") + 64);
+  });
 });

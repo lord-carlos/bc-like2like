@@ -29,6 +29,7 @@ export interface TtlLruCacheStats {
 interface CacheEntry<V> {
   value: V;
   expiresAt: number;
+  staleExpiresAt: number;
   size: number;
 }
 
@@ -67,7 +68,11 @@ export class TtlLruCache<V> {
       options.estimateBytes ??
       ((value: V) => {
         try {
-          return JSON.stringify(value)?.length ?? 0;
+          const serialized = JSON.stringify(value);
+          if (serialized === undefined) return 0;
+          // Count encoded bytes rather than UTF-16 code units, plus a small
+          // allowance for object/string overhead not represented in JSON.
+          return Buffer.byteLength(serialized, "utf8") + 64;
         } catch {
           return 0;
         }
@@ -81,20 +86,42 @@ export class TtlLruCache<V> {
       return null;
     }
 
-    if (entry.expiresAt <= this.now()) {
+    const now = this.now();
+    if (entry.staleExpiresAt <= now) {
       this.remove(key, "ttl");
       this.misses++;
       return null;
     }
 
-    // Refresh LRU position.
+    // Refresh LRU position for both fresh and stale-while-revalidate reads.
     this.entries.delete(key);
     this.entries.set(key, entry);
+    if (entry.expiresAt <= now) {
+      this.misses++;
+      return null;
+    }
+
     this.hits++;
     return entry.value;
   }
 
-  set(key: string, value: V, ttlMs?: number): void {
+  private getStaleValue(key: string): V | null {
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    const now = this.now();
+    if (entry.staleExpiresAt <= now) {
+      this.remove(key, "ttl");
+      return null;
+    }
+    if (entry.expiresAt > now) return entry.value;
+
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    this.misses++;
+    return entry.value;
+  }
+
+  set(key: string, value: V, ttlMs?: number, staleTtlMs = 0): void {
     const now = this.now();
     const ttl = ttlMs ?? this.ttlMs;
 
@@ -112,9 +139,11 @@ export class TtlLruCache<V> {
       this.totalBytes -= existing.size;
     }
 
+    const staleTtl = Number.isFinite(staleTtlMs) ? Math.max(0, staleTtlMs) : 0;
     this.entries.set(key, {
       value,
       expiresAt: now + ttl,
+      staleExpiresAt: now + ttl + staleTtl,
       size,
     });
     this.totalBytes += size;
@@ -146,7 +175,7 @@ export class TtlLruCache<V> {
 
   pruneExpired(now = this.now()): void {
     for (const [key, entry] of this.entries) {
-      if (entry.expiresAt <= now) {
+      if (entry.staleExpiresAt <= now) {
         this.remove(key, "ttl");
       }
     }
@@ -159,6 +188,44 @@ export class TtlLruCache<V> {
 
     const pending = this.inFlight.get(key);
     if (pending) return pending;
+    return this.startLoad(key, load, ttlMs);
+  }
+
+  /**
+   * Return fresh data immediately. Once fresh data expires, serve it while a
+   * single background load refreshes the entry. Failed refreshes leave the
+   * stale value available until staleTtlMs elapses.
+   */
+  getOrLoadStaleWhileRevalidate(
+    key: string,
+    load: () => Promise<V>,
+    ttlMs?: number,
+    staleTtlMs = 0
+  ): Promise<V> {
+    const cached = this.get(key);
+    if (cached !== null) return Promise.resolve(cached);
+
+    const stale = this.getStaleValue(key);
+    if (stale !== null) {
+      if (!this.inFlight.has(key)) {
+        void this.startLoad(key, load, ttlMs, staleTtlMs).catch(() => undefined);
+      }
+      return Promise.resolve(stale);
+    }
+
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+    return this.startLoad(key, load, ttlMs, staleTtlMs);
+  }
+
+  private startLoad(
+    key: string,
+    load: () => Promise<V>,
+    ttlMs?: number,
+    staleTtlMs = 0
+  ): Promise<V> {
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
 
     const generation = this.generation;
     let promise!: Promise<V>;
@@ -167,7 +234,7 @@ export class TtlLruCache<V> {
       try {
         const value = await load();
         if (value !== null && value !== undefined && generation === this.generation) {
-          this.set(key, value, ttlMs);
+          this.set(key, value, ttlMs, staleTtlMs);
         }
         return value;
       } finally {
@@ -206,7 +273,7 @@ export class TtlLruCache<V> {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined) break;
       const entry = this.entries.get(oldestKey);
-      this.remove(oldestKey, entry && entry.expiresAt <= now ? "ttl" : "lru");
+      this.remove(oldestKey, entry && entry.staleExpiresAt <= now ? "ttl" : "lru");
     }
   }
 

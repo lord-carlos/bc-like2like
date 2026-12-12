@@ -65,15 +65,16 @@ export function summarizeDetailsProgress<T extends { detailsLoaded: boolean }>(
 export function mergeReleaseDetails(
   release: DiscoveredRelease,
   details: ReleaseDetails | undefined
-): void {
-  if (details) {
-    release.tags = details.tags || [];
-    if (Array.isArray(details.tracks) && details.tracks.length > 0) {
-      release.tracks = details.tracks;
-    }
-    if (details.numStreamableTracks) {
-      release.numStreamableTracks = details.numStreamableTracks;
-    }
+): boolean {
+  if (!details) return false;
+
+  release.tags = details.tags || [];
+  if (Array.isArray(details.tracks) && details.tracks.length > 0) {
+    release.tracks = details.tracks;
+  }
+  if (details.numStreamableTracks) {
+    release.numStreamableTracks = details.numStreamableTracks;
   }
   release.detailsLoaded = true;
+  return true;
 }

@@ -1141,8 +1141,7 @@ async function loadProgressiveDetails(
 
         lastBatch = slice;
         for (const rel of slice) {
-          mergeReleaseDetails(rel, data.details?.[rel.key]);
-          loadedCount++;
+          if (mergeReleaseDetails(rel, data.details?.[rel.key])) loadedCount++;
         }
 
         tagProgressBadge.textContent = `Loading tags (${loadedCount}/${total})…`;
