@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   defaultTableSortFor,
+  isNonDefaultTableSort,
   sortReleasesForTable,
   type SortableRelease,
   type TableSortState,
@@ -44,6 +45,49 @@ describe("defaultTableSortFor", () => {
   test("keeps server order for newest and random discovery", () => {
     expect(defaultTableSortFor("newest")).toEqual({ column: null, ascending: false });
     expect(defaultTableSortFor("random")).toEqual({ column: null, ascending: false });
+  });
+});
+
+describe("isNonDefaultTableSort", () => {
+  test("treats the default sort for each discovery mode as inactive", () => {
+    expect(isNonDefaultTableSort(defaultTableSortFor("most_shared"), "most_shared")).toBe(
+      false
+    );
+    expect(isNonDefaultTableSort(defaultTableSortFor("newest"), "newest")).toBe(false);
+    expect(isNonDefaultTableSort(defaultTableSortFor("random"), "random")).toBe(false);
+  });
+
+  test("detects a user-chosen column on newest and random searches", () => {
+    expect(isNonDefaultTableSort({ column: "title", ascending: true }, "newest")).toBe(
+      true
+    );
+    expect(isNonDefaultTableSort({ column: "shared", ascending: false }, "random")).toBe(
+      true
+    );
+  });
+
+  test("compares direction when the column matches the default", () => {
+    expect(
+      isNonDefaultTableSort({ column: "shared", ascending: false }, "most_shared")
+    ).toBe(false);
+    expect(
+      isNonDefaultTableSort({ column: "shared", ascending: true }, "most_shared")
+    ).toBe(true);
+  });
+
+  test("ignores direction while the column is null", () => {
+    expect(isNonDefaultTableSort({ column: null, ascending: true }, "newest")).toBe(
+      false
+    );
+    expect(isNonDefaultTableSort({ column: null, ascending: true }, "random")).toBe(
+      false
+    );
+  });
+
+  test("treats dropping the default shared column as non-default", () => {
+    expect(isNonDefaultTableSort({ column: null, ascending: true }, "most_shared")).toBe(
+      true
+    );
   });
 });
 

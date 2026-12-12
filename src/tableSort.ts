@@ -25,6 +25,24 @@ export function defaultTableSortFor(sortOrder: SortOrder): TableSortState {
   return sortOrder === "most_shared" ? SHARED_SORT : SERVER_ORDER;
 }
 
+/**
+ * Whether `sort` overrides the default order for the given discovery mode.
+ *
+ * A non-default sort counts as a user-applied filter because resetting it
+ * restores the server's discovery order. Direction only matters for an active
+ * column; `column: null` always means "keep server order" regardless of the
+ * stale ascending flag it may carry.
+ */
+export function isNonDefaultTableSort(
+  sort: TableSortState,
+  sortOrder: SortOrder
+): boolean {
+  const defaultSort = defaultTableSortFor(sortOrder);
+  if (sort.column !== defaultSort.column) return true;
+  if (sort.column === null) return false;
+  return sort.ascending !== defaultSort.ascending;
+}
+
 /** The subset of a discovered release needed to sort the results table. */
 export interface SortableRelease {
   sharedSupportersCount: number;
