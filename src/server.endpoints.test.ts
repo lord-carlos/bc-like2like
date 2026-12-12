@@ -269,10 +269,10 @@ describe("rate limiting", () => {
     expect((await limited.json()).error).toContain("Too many explore requests");
   });
 
-  test("keys limits by the last X-Forwarded-For hop", async () => {
-    const searchRequest = (lastHop: string) =>
+  test("ignores spoofed X-Forwarded-For from an untrusted socket peer", async () => {
+    const searchRequest = (client: string) =>
       new Request("http://localhost/api/search?q=dub&mock=1", {
-        headers: { "X-Forwarded-For": `198.51.100.1, ${lastHop}` },
+        headers: { "X-Forwarded-For": client },
       });
 
     for (let i = 0; i < 60; i++) {
@@ -280,12 +280,8 @@ describe("rate limiting", () => {
       expect(res.status).toBe(200);
     }
 
-    const limited = await handleRequest(searchRequest("203.0.113.7"), stubServer, false);
+    const limited = await handleRequest(searchRequest("203.0.113.8"), stubServer, false);
     expect(limited.status).toBe(429);
-
-    // A different final hop gets its own bucket.
-    const otherClient = await handleRequest(searchRequest("203.0.113.8"), stubServer, false);
-    expect(otherClient.status).toBe(200);
   });
 });
 
