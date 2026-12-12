@@ -878,7 +878,7 @@ async function runExplore(options: ExploreRunOptions = {}) {
     if (currentGen !== detailsLoadGeneration || exploreController.signal.aborted) return;
     setCachedSearchResult(searchCoreKey(core), exploreData);
 
-    applyExploreResponse(core, exploreData, historyFilters);
+    applyExploreResponse(core, exploreData, historyFilters, currentGen);
 
     if (options.recordHistory !== false && !options.fromHistory) {
       commitSearchHistory(core, readFiltersFromDom());
@@ -913,13 +913,20 @@ async function runExplore(options: ExploreRunOptions = {}) {
 function applyExploreResponse(
   core: SearchCore,
   data: ExploreResponse,
-  filters: FiltersState | null
+  filters: FiltersState | null,
+  generation: number
 ) {
   cancelTableSearchDebounce();
   currentSearchCore = normalizeSearchCore(core);
   visibleSearchCore = currentSearchCore;
   currentSeed = data.seed;
   allReleases = data.releases || [];
+
+  // Own details loading before the first paint. Fresh and cached responses both
+  // render here before loadProgressiveDetails() runs, so unloaded rows and the
+  // tag cloud must already show "loading" rather than "not loaded".
+  detailsLoadingGeneration =
+    summarizeDetailsProgress(allReleases).pending > 0 ? generation : null;
 
   activeTrackIndexByRelease.clear();
   expandedAlbumKeys.clear();
@@ -964,7 +971,7 @@ function restoreSearch(core: SearchCore, filters: FiltersState) {
     return;
   }
 
-  applyExploreResponse(core, cached, filters);
+  applyExploreResponse(core, cached, filters, currentGen);
 
   if (allReleases.some((rel) => !rel.detailsLoaded)) {
     loadProgressiveDetails(currentGen, core.mock);
@@ -1099,6 +1106,12 @@ async function loadProgressiveDetails(
   tagProgressBadge.classList.remove("hidden");
   tagProgressBadge.classList.add("is-loading");
   tagProgressBadge.textContent = `Loading tags (${loadedCount}/${total})…`;
+
+  if (options.isRetry) {
+    // One repaint flips stale "not loaded" hints to loading. Individual batches
+    // continue with targeted updates; this must not become a per-batch rebuild.
+    renderDetailsBatchInPlace(allReleases);
+  }
 
   try {
     for (let i = 0; i < pending.length; i += batchSize) {
