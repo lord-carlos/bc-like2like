@@ -24,4 +24,14 @@ describe("index.html startup hints", () => {
     expect(html).toContain('rel="preconnect"');
     expect(html).toContain('href="https://f4.bcbits.com"');
   });
+
+  test("ships a hidden Retry details action for failed background batches", () => {
+    const retryButton = html.match(
+      /<button\b[^>]*\bid="retry-details-btn"[^>]*>[\s\S]*?<\/button>/s
+    )?.[0];
+
+    expect(retryButton).toBeDefined();
+    expect(retryButton).toContain("Retry details");
+    expect(retryButton).toMatch(/\bhidden\b/);
+  });
 });
