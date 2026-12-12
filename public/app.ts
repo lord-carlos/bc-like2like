@@ -34,6 +34,7 @@ import {
   detailsRequireReconcile,
   mergeReleaseDetails,
   releasesNeedingDetails,
+  summarizeDetailsProgress,
   type DetailsRenderContext,
 } from "../src/detailsRender";
 
@@ -104,6 +105,10 @@ let tableSort: TableSortState = defaultTableSortFor(DEFAULT_SEARCH_CORE.sortOrde
 
 // Progressive background details cancellation token
 let detailsLoadGeneration = 0;
+// Which generation currently owns the details loader. A stopped/failed or
+// superseded load leaves this pointing at an older generation so rows can show
+// "not loaded" instead of a permanently spinning "loading..." hint.
+let detailsLoadingGeneration: number | null = null;
 
 // A failed details batch leaves the rest of the tags/tracklists unloaded. Keep
 // the captured generation and mode so Retry continues only the remaining work
@@ -144,6 +149,9 @@ let hasStartedSearch = false;
 const MAX_CACHED_SEARCH_RESULTS = 20;
 const searchResultCache = new Map<string, ExploreResponse>();
 let currentSearchCore: SearchCore | null = null;
+// The search whose results are actually painted on screen. If a new explore
+// fails, this remains the source of truth for Retry details (especially mock).
+let visibleSearchCore: SearchCore | null = null;
 
 function getCachedSearchResult(key: string): ExploreResponse | undefined {
   const cached = searchResultCache.get(key);
@@ -489,6 +497,47 @@ function hideDetailsRetry() {
   retryDetailsBtn.classList.add("hidden");
 }
 
+/** True only while the current generation is actively fetching details. */
+function detailsLoadingActive(): boolean {
+  return detailsLoadingGeneration !== null && detailsLoadingGeneration === detailsLoadGeneration;
+}
+
+/**
+ * Retry hides the focused button before loading. Put focus somewhere useful
+ * afterwards instead of leaving it on <body>: the Retry action if more work
+ * remains, otherwise the visible count badge (focusable via tabindex="-1").
+ */
+function restoreFocusAfterDetailsRetry(succeeded: boolean) {
+  const active = document.activeElement as HTMLElement | null;
+  if (active && active !== document.body) return;
+  const target = succeeded ? visibleCountBadge : retryDetailsBtn;
+  target.focus({ preventScroll: true });
+}
+
+/**
+ * The previous results can still be visible when a superseding explore fails.
+ * Its details were cancelled by `beginRequestGeneration`, so restore an honest
+ * incomplete badge and a Retry action for the current generation. Retry then
+ * resumes only the releases that never loaded; nothing restarts automatically.
+ */
+function restoreIncompleteDetailsState(generation: number, mockMode: boolean) {
+  const summary = summarizeDetailsProgress(allReleases);
+  if (summary.pending === 0) {
+    tagProgressBadge.classList.remove("is-loading");
+    tagProgressBadge.classList.add("hidden");
+    hideDetailsRetry();
+    return;
+  }
+
+  tagProgressBadge.classList.remove("hidden", "is-loading");
+  tagProgressBadge.textContent = `Tags incomplete (${summary.loaded}/${summary.total})`;
+  showDetailsRetry(generation, mockMode);
+
+  // Repaint the still-visible rows so any aborted "loading..." hint becomes
+  // "not loaded" while keeping the user's current filters and order.
+  applyFiltersAndRender({ rebuildTagCloud: true });
+}
+
 function describeRetry(event: ApiRetryEvent): string {
   const seconds = Math.max(1, Math.ceil(event.delayMs / 1000));
   if (event.error instanceof Error && "source" in event.error && event.error.source === "bandcamp") {
@@ -659,7 +708,7 @@ retryDetailsBtn.addEventListener("click", () => {
     return;
   }
   hideDetailsRetry();
-  void loadProgressiveDetails(retry.generation, retry.mockMode);
+  void loadProgressiveDetails(retry.generation, retry.mockMode, { isRetry: true });
 });
 
 // --- Search Box Autocomplete (when typing non-URL text) ---
@@ -829,7 +878,7 @@ async function runExplore(options: ExploreRunOptions = {}) {
     if (currentGen !== detailsLoadGeneration || exploreController.signal.aborted) return;
     setCachedSearchResult(searchCoreKey(core), exploreData);
 
-    applyExploreResponse(core, exploreData, historyFilters);
+    applyExploreResponse(core, exploreData, historyFilters, currentGen);
 
     if (options.recordHistory !== false && !options.fromHistory) {
       commitSearchHistory(core, readFiltersFromDom());
@@ -845,8 +894,12 @@ async function runExplore(options: ExploreRunOptions = {}) {
       return;
     }
     // Keep filter persistence pointed at the search that is still on screen.
-    currentSearchCore = getHistorySearchCore();
+    currentSearchCore = visibleSearchCore ?? getHistorySearchCore();
     showStatus(formatApiError(err), "error");
+    restoreIncompleteDetailsState(
+      currentGen,
+      visibleSearchCore?.mock ?? currentSearchCore?.mock ?? false
+    );
   } finally {
     if (exploreAbortController === exploreController) {
       exploreAbortController = null;
@@ -860,12 +913,20 @@ async function runExplore(options: ExploreRunOptions = {}) {
 function applyExploreResponse(
   core: SearchCore,
   data: ExploreResponse,
-  filters: FiltersState | null
+  filters: FiltersState | null,
+  generation: number
 ) {
   cancelTableSearchDebounce();
   currentSearchCore = normalizeSearchCore(core);
+  visibleSearchCore = currentSearchCore;
   currentSeed = data.seed;
   allReleases = data.releases || [];
+
+  // Own details loading before the first paint. Fresh and cached responses both
+  // render here before loadProgressiveDetails() runs, so unloaded rows and the
+  // tag cloud must already show "loading" rather than "not loaded".
+  detailsLoadingGeneration =
+    summarizeDetailsProgress(allReleases).pending > 0 ? generation : null;
 
   activeTrackIndexByRelease.clear();
   expandedAlbumKeys.clear();
@@ -910,7 +971,7 @@ function restoreSearch(core: SearchCore, filters: FiltersState) {
     return;
   }
 
-  applyExploreResponse(core, cached, filters);
+  applyExploreResponse(core, cached, filters, currentGen);
 
   if (allReleases.some((rel) => !rel.detailsLoaded)) {
     loadProgressiveDetails(currentGen, core.mock);
@@ -924,6 +985,8 @@ function resetToEmptyState() {
   cancelTableSearchDebounce();
   cancelScheduledFiltersRender();
   currentSearchCore = null;
+  visibleSearchCore = null;
+  detailsLoadingGeneration = null;
   currentSeed = null;
   allReleases = [];
   filteredReleases = [];
@@ -1003,7 +1066,16 @@ function renderDetailsBatchInPlace(batch: readonly DiscoveredRelease[]) {
   });
 }
 
-async function loadProgressiveDetails(gen: number, mockMode: boolean) {
+interface DetailsLoadOptions {
+  /** Focus a sensible target once a user-triggered Retry finishes. */
+  isRetry?: boolean;
+}
+
+async function loadProgressiveDetails(
+  gen: number,
+  mockMode: boolean,
+  options: DetailsLoadOptions = {}
+) {
   hideDetailsRetry();
 
   // A retry (or any later load) must never leave a duplicate details loop
@@ -1014,6 +1086,7 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
 
   const pending = releasesNeedingDetails(allReleases);
   if (pending.length === 0) {
+    detailsLoadingGeneration = null;
     tagProgressBadge.classList.remove("is-loading");
     tagProgressBadge.classList.add("hidden");
     renderTagCloud();
@@ -1022,14 +1095,23 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
 
   const controller = new AbortController();
   detailsAbortController = controller;
+  detailsLoadingGeneration = gen;
 
   const batchSize = 20;
   const total = allReleases.length;
-  let loadedCount = total - pending.length;
+  const initial = summarizeDetailsProgress(allReleases);
+  let loadedCount = initial.loaded;
   let stoppedEarly = false;
+  let lastBatch: DiscoveredRelease[] = [];
   tagProgressBadge.classList.remove("hidden");
   tagProgressBadge.classList.add("is-loading");
   tagProgressBadge.textContent = `Loading tags (${loadedCount}/${total})…`;
+
+  if (options.isRetry) {
+    // One repaint flips stale "not loaded" hints to loading. Individual batches
+    // continue with targeted updates; this must not become a per-batch rebuild.
+    renderDetailsBatchInPlace(allReleases);
+  }
 
   try {
     for (let i = 0; i < pending.length; i += batchSize) {
@@ -1056,6 +1138,7 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
 
         if (gen !== detailsLoadGeneration || controller.signal.aborted) return;
 
+        lastBatch = slice;
         for (const rel of slice) {
           mergeReleaseDetails(rel, data.details?.[rel.key]);
           loadedCount++;
@@ -1087,22 +1170,39 @@ async function loadProgressiveDetails(gen: number, mockMode: boolean) {
 
     if (gen === detailsLoadGeneration) {
       if (stoppedEarly) {
+        detailsLoadingGeneration = null;
         tagProgressBadge.classList.remove("is-loading");
         tagProgressBadge.textContent = `Tags incomplete (${loadedCount}/${total})`;
         showDetailsRetry(gen, mockMode);
+        // A failure can change membership/order (or leave unloaded hints), so
+        // keep the full reconcile on this path.
+        applyFiltersAndRender({ rebuildTagCloud: true });
       } else {
+        detailsLoadingGeneration = null;
         tagProgressBadge.classList.remove("is-loading");
         tagProgressBadge.classList.add("hidden");
         hideStatus();
         hideDetailsRetry();
+
+        if (detailsRequireReconcile(currentDetailsRenderContext())) {
+          applyFiltersAndRender({ rebuildTagCloud: true });
+        } else {
+          // The common path has stable membership and order: paint just the
+          // last batch in place instead of rebuilding the whole table.
+          cancelScheduledFiltersRender();
+          renderDetailsBatchInPlace(lastBatch);
+          updateVisibleCountBadge();
+        }
       }
-      // Always finish with one accurate render, including after a failure, so
-      // every successfully loaded detail and the Retry action are reflected.
-      applyFiltersAndRender({ rebuildTagCloud: true });
+
+      if (options.isRetry) {
+        restoreFocusAfterDetailsRetry(!stoppedEarly);
+      }
     }
   } finally {
     if (detailsAbortController === controller) {
       detailsAbortController = null;
+      if (detailsLoadingGeneration === gen) detailsLoadingGeneration = null;
     }
   }
 }
@@ -1163,6 +1263,10 @@ function applyUserFilterChange(options: { rebuildTagCloud?: boolean } = {}) {
   });
 }
 
+function updateVisibleCountBadge() {
+  visibleCountBadge.textContent = `${filteredReleases.length} of ${allReleases.length} releases`;
+}
+
 function applyFiltersAndRender(options: RenderOptions = {}) {
   const { rebuildTagCloud = false, persistHistory = false } = options;
   cancelScheduledFiltersRender();
@@ -1220,7 +1324,7 @@ function applyFiltersAndRender(options: RenderOptions = {}) {
     (rel) => getActiveTrackForRelease(rel)?.duration || 0
   );
 
-  visibleCountBadge.textContent = `${filteredReleases.length} of ${allReleases.length} releases`;
+  updateVisibleCountBadge();
 
   const hasActiveFilter =
     selectedTags.size > 0 ||
@@ -1289,7 +1393,14 @@ function renderTagCloud() {
     .slice(0, 40);
 
   if (sortedTags.length === 0) {
-    tagCloud.innerHTML = `<span class="muted-hint">Loading tags from release pages...</span>`;
+    const summary = summarizeDetailsProgress(allReleases);
+    if (summary.pending === 0 && summary.total > 0) {
+      tagCloud.innerHTML = `<span class="muted-hint">No tags found.</span>`;
+    } else if (detailsLoadingActive()) {
+      tagCloud.innerHTML = `<span class="muted-hint" data-details-state="loading">Loading tags from release pages...</span>`;
+    } else {
+      tagCloud.innerHTML = `<span class="muted-hint" data-details-state="unavailable">Tags not loaded.</span>`;
+    }
     return;
   }
 
@@ -1326,7 +1437,11 @@ function hasMultipleTracks(rel: DiscoveredRelease): boolean {
 }
 
 function rowTagsHtml(rel: DiscoveredRelease): string {
-  if (!rel.detailsLoaded) return `<span class="muted-hint">loading...</span>`;
+  if (!rel.detailsLoaded) {
+    return detailsLoadingActive()
+      ? `<span class="muted-hint" data-details-state="loading">loading...</span>`
+      : `<span class="muted-hint" data-details-state="unavailable">not loaded</span>`;
+  }
   if (rel.tags.length === 0) return `<span class="muted-hint">—</span>`;
   return rel.tags
     .slice(0, 6)
@@ -1430,11 +1545,14 @@ function albumTracklistHtml(rel: DiscoveredRelease): string {
     })
     .join("");
 
-  return `${trackButtonsHtml}${
+  const tracklistHint =
     !rel.detailsLoaded && rel.tracks.length < rel.numStreamableTracks
-      ? `<span class="muted-hint" style="align-self:center;">Loading full album tracklist...</span>`
-      : ""
-  }`;
+      ? detailsLoadingActive()
+        ? `<span class="muted-hint" style="align-self:center;" data-details-state="loading">Loading full album tracklist...</span>`
+        : `<span class="muted-hint" style="align-self:center;" data-details-state="unavailable">Full album tracklist not loaded.</span>`
+      : "";
+
+  return `${trackButtonsHtml}${tracklistHint}`;
 }
 
 function albumDrawerRowHtml(rel: DiscoveredRelease): string {
@@ -1499,6 +1617,7 @@ function focusSelectorFor(el: HTMLElement): string | null {
     "data-row-tag",
     "data-tag",
     "data-filter-kind",
+    "data-filter-value",
   ];
   const parts = [el.tagName.toLowerCase()];
   for (const attribute of attributes) {
@@ -1530,6 +1649,16 @@ function updateRowDetailsInPlace(rel: DiscoveredRelease) {
   const row = releaseRowElement(rel.key);
   if (!row) return;
 
+  const multipleTracks = hasMultipleTracks(rel);
+
+  // Refined details can prove an album is actually a single track. Remove any
+  // open tracklist drawer and its expansion state so nothing stale remains.
+  if (!multipleTracks) {
+    expandedAlbumKeys.delete(rel.key);
+    row.classList.remove("expanded");
+    drawerRowElement(rel.key)?.remove();
+  }
+
   const tagsEl = row.querySelector<HTMLElement>(".col-tags .row-tags");
   if (tagsEl) tagsEl.innerHTML = rowTagsHtml(rel);
 
@@ -1543,7 +1672,7 @@ function updateRowDetailsInPlace(rel: DiscoveredRelease) {
   const subtitleRow = row.querySelector<HTMLElement>(".active-track-sub");
   if (subtitleRow) {
     const expandBtn = subtitleRow.querySelector<HTMLButtonElement>(".expand-tracks-btn");
-    if (hasMultipleTracks(rel)) {
+    if (multipleTracks) {
       if (!expandBtn) {
         subtitleRow.insertAdjacentHTML(
           "beforeend",
@@ -1562,7 +1691,7 @@ function updateRowDetailsInPlace(rel: DiscoveredRelease) {
   const durationCell = row.querySelector<HTMLElement>(".col-duration");
   if (durationCell) durationCell.textContent = formatDuration(activeTrack?.duration || 0);
 
-  updateDrawerContents(rel);
+  if (multipleTracks) updateDrawerContents(rel);
 }
 
 /** Refresh an already-expanded drawer's tracklist without collapsing it. */
@@ -1812,6 +1941,10 @@ clearFiltersBtn.addEventListener("click", () => {
   trackPresetButtons.querySelectorAll(".chip-btn").forEach((b) => {
     b.classList.toggle("active", (b as HTMLElement).dataset.preset === "all");
   });
+  // Reset Filters restores the discovery order too: `newest`/`random` searches
+  // return to server order instead of keeping a column sort the user picked.
+  tableSort = defaultTableSortFor(currentSearchCore?.sortOrder ?? DEFAULT_SEARCH_CORE.sortOrder);
+  syncSortIndicators();
   applyUserFilterChange({ rebuildTagCloud: true });
 });
 
@@ -2103,6 +2236,16 @@ playerVolumeSlider.addEventListener("input", () => {
 });
 
 // --- Global Keyboard Shortcuts ---
+/** Native controls that should receive Space instead of the media shortcut. */
+function activatesWithSpace(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName.toLowerCase();
+  if (tag === "button" || tag === "summary") return true;
+  if (tag === "a" && el.hasAttribute("href")) return true;
+  const role = el.getAttribute("role");
+  return role === "button" || role === "link" || role === "checkbox" || role === "switch";
+}
+
 document.addEventListener("keydown", (e) => {
   const activeTag = (document.activeElement?.tagName || "").toLowerCase();
   const isTyping =
@@ -2130,6 +2273,19 @@ document.addEventListener("keydown", (e) => {
 
   // Do not trigger media shortcuts when typing in an input field (except range sliders)
   if (isTyping && (document.activeElement as HTMLInputElement)?.type !== "range") {
+    return;
+  }
+
+  // Space activates a focused button/link/role=button; do not toggle playback.
+  // Real buttons handle Space natively; links and custom role controls do not,
+  // so activate them explicitly instead of letting Space scroll the page.
+  const activeElement = document.activeElement as HTMLElement | null;
+  if ((e.code === "Space" || e.key === " ") && activatesWithSpace(activeElement)) {
+    const tag = activeElement?.tagName.toLowerCase();
+    if (activeElement && tag !== "button" && tag !== "summary") {
+      e.preventDefault();
+      activeElement.click();
+    }
     return;
   }
 
