@@ -1,4 +1,5 @@
 import { apiFetch, formatApiError, type ApiRetryEvent } from "./apiClient";
+import { loadAppConfig, resolveMockState } from "./appConfig";
 import type {
   DetailsResponse,
   DiscoveredRelease,
@@ -91,6 +92,10 @@ let tableSortAsc = false;
 
 // Progressive background details cancellation token
 let detailsLoadGeneration = 0;
+
+// True once the initial page has started a search, so a late /api/config
+// response cannot replace it with the mock demo.
+let hasStartedSearch = false;
 
 // Search history: cached responses per search plus the active search core.
 const MAX_CACHED_SEARCH_RESULTS = 20;
@@ -510,6 +515,12 @@ themeToggleBtn.addEventListener("click", () => {
 });
 
 // --- Initialization & Mock Mode Detection ---
+function startMockDemo() {
+  hasStartedSearch = true;
+  const mockCore = normalizeSearchCore({ ...readSearchCoreFromForm(), mock: true });
+  void runExplore({ core: mockCore, recordHistory: false });
+}
+
 async function initApp() {
   initTheme();
   loadCrateFromStorage();
@@ -518,42 +529,44 @@ async function initApp() {
   const urlParams = new URLSearchParams(window.location.search);
   const urlMockParam = urlParams.get("mock") === "1" || urlParams.get("mock") === "true";
 
-  let showDevTools = false;
-  try {
-    const cfg = await apiFetch<{ devTools?: boolean; defaultMockMode?: boolean }>("/api/config", {
-      retries: 1,
-    });
-    showDevTools = Boolean(cfg.devTools);
-    isMockMode = Boolean(cfg.defaultMockMode || (showDevTools && urlMockParam));
-  } catch {
-    // Fail safe: behave like a release build if the config can't be loaded.
-    isMockMode = false;
-  }
+  // Config only controls dev-tool visibility and the default mock demo, so load
+  // it alongside startup instead of making deep-link restoration wait for it.
+  const configPromise = loadAppConfig();
 
-  mockToggle.classList.toggle("hidden", !showDevTools);
-  loadMockDemoBtn.classList.toggle("hidden", !showDevTools);
-  mockCheckbox.checked = isMockMode;
-  document.documentElement.dataset.appReady = "true";
-
-  // Restore a shared/bookmarked search from the query string.
+  // Restore a shared/bookmarked search from the query string immediately.
   let initialCore = searchCoreFromParams(urlParams);
   if (initialCore) {
-    // A server-wide mock mode wins over whatever the URL says.
-    initialCore = normalizeSearchCore({ ...initialCore, mock: isMockMode });
-    if (!initialCore.url) initialCore = null;
+    // `?mock=1` without a URL only asks for the offline demo, not a search.
+    initialCore = initialCore.url ? initialCore : null;
   }
+  if (initialCore && urlMockParam) {
+    initialCore = normalizeSearchCore({ ...initialCore, mock: true });
+  }
+
+  document.documentElement.dataset.appReady = "true";
 
   if (initialCore) {
     applySearchCoreToForm(initialCore);
     void runExplore({ core: initialCore });
-    return;
+  } else if (urlMockParam) {
+    // Explicit mock deep link: start the demo without waiting for /api/config.
+    isMockMode = true;
+    mockCheckbox.checked = true;
+    startMockDemo();
   }
+
+  // Apply config whenever it arrives, but never block the app or a running search.
+  const cfg = await configPromise;
+  const mockState = resolveMockState(cfg, urlMockParam, isMockMode);
+  mockToggle.classList.toggle("hidden", !mockState.showDevTools);
+  loadMockDemoBtn.classList.toggle("hidden", !mockState.showDevTools);
+  isMockMode = mockState.isMockMode;
+  mockCheckbox.checked = isMockMode;
 
   // Dev convenience: load the offline demo dataset, but don't add a history entry
   // for it. The first real search will replace the initial page entry.
-  if (isMockMode) {
-    const mockCore = normalizeSearchCore({ ...readSearchCoreFromForm(), mock: true });
-    void runExplore({ core: mockCore, recordHistory: false });
+  if (!hasStartedSearch && isMockMode) {
+    startMockDemo();
   }
 }
 
@@ -709,6 +722,7 @@ async function runExplore(options: ExploreRunOptions = {}) {
     return;
   }
 
+  hasStartedSearch = true;
   detailsLoadGeneration++;
   const currentGen = detailsLoadGeneration;
 
