@@ -274,6 +274,14 @@ describe("parseBandcampSearchHtml", () => {
     expect(parseBandcampSearchHtml("<ul></ul>")).toEqual([]);
   });
 
+  test("ignores unrelated malformed release metadata on search pages", () => {
+    const html = `<html><head>
+      <meta name="bc-page-properties" content="{not-json}">
+      <script type="application/ld+json">{also-not-json}</script>
+    </head><body><ul></ul></body></html>`;
+    expect(parseBandcampSearchHtml(html)).toEqual([]);
+  });
+
   test.each([
     [
       "missing type",

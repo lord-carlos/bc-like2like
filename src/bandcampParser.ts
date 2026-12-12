@@ -200,7 +200,7 @@ function assertHasHtmlMarkup(html: string): void {
   }
 }
 
-function collectHtmlFacts(html: string): HtmlFacts {
+function collectHtmlFacts(html: string, includeReleaseMetadata = true): HtmlFacts {
   const facts: HtmlFacts = {
     pageProperties: [],
     tralbums: [],
@@ -287,6 +287,7 @@ function collectHtmlFacts(html: string): HtmlFacts {
 
   const rewriter = new HTMLRewriter();
 
+  if (includeReleaseMetadata) {
   rewriter.on("meta", {
     element(element) {
       const name = (element.getAttribute("name") ?? "").toLowerCase();
@@ -345,6 +346,8 @@ function collectHtmlFacts(html: string): HtmlFacts {
       if (activeTag) activeTag.text += text.text;
     },
   });
+
+  }
 
   rewriter.on("li.searchresult.data-search", {
     element(element) {
@@ -677,5 +680,5 @@ export function parseBandcampSearchHtml(html: string): SearchResultItem[] {
   if (typeof html !== "string" || !html.trim()) fail("Bandcamp search HTML is empty.");
   assertNotBlocked(html);
   assertHasHtmlMarkup(html);
-  return collectHtmlFacts(html).searchResults;
+  return collectHtmlFacts(html, false).searchResults;
 }

@@ -34,6 +34,14 @@ export function fanCollectionDepth(data: unknown, requestedCount: number): numbe
   return Array.isArray(items) ? Math.min(requestedCount, items.length) : 0;
 }
 
+/** A short response is exhausted unless the API explicitly says more items exist. */
+export function fanCollectionIsComplete(data: unknown, requestedCount: number): boolean {
+  if (!data || typeof data !== "object") return false;
+  const value = data as { items?: unknown; has_more?: unknown; more?: unknown };
+  if (!Array.isArray(value.items) || value.items.length >= requestedCount) return false;
+  return value.has_more !== true && value.more !== true;
+}
+
 export interface CacheableDetailItem {
   key: string;
   itemUrl: string;

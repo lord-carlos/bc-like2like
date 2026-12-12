@@ -516,7 +516,7 @@ function cloneResponse(response: Response, bytes: Uint8Array): Response {
   });
   // Response.url is read-only in the constructor but useful to callers that
   // inspect the final manually-followed URL.
-  Object.defineProperty(cloned, "url", { value: response.url });
+  Object.defineProperty(cloned, "url", { value: response.url, configurable: true });
   return cloned;
 }
 

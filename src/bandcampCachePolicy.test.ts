@@ -3,6 +3,7 @@ import {
   canonicalizeBandcampUrl,
   dedupeDetailItems,
   fanCollectionDepth,
+  fanCollectionIsComplete,
 } from "./bandcampCachePolicy";
 
 describe("Bandcamp cache policy", () => {
@@ -24,6 +25,12 @@ describe("Bandcamp cache policy", () => {
     expect(fanCollectionDepth({ items: [{}, {}] }, 50)).toBe(2);
     expect(fanCollectionDepth({ items: [] }, 50)).toBe(0);
     expect(fanCollectionDepth(null, 50)).toBe(0);
+  });
+
+  test("distinguishes exhausted collections from partial responses", () => {
+    expect(fanCollectionIsComplete({ items: [{}, {}] }, 50)).toBe(true);
+    expect(fanCollectionIsComplete({ items: [{}, {}] }, 2)).toBe(false);
+    expect(fanCollectionIsComplete({ items: [{}], has_more: true }, 50)).toBe(false);
   });
 
   test("deduplicates detail aliases and prefers a usable URL", () => {

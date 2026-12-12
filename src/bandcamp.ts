@@ -12,6 +12,18 @@ import type {
 } from "./types";
 import { TtlLruCache } from "./ttlCache";
 import {
+  BandcampParseError,
+  parseBandcampReleaseHtml,
+  parseBandcampSearchHtml,
+  type ParsedBandcampReleasePage,
+} from "./bandcampParser";
+import {
+  canonicalizeBandcampUrl,
+  dedupeDetailItems,
+  fanCollectionDepth,
+  fanCollectionIsComplete,
+} from "./bandcampCachePolicy";
+import {
   BandcampRateLimitError,
   BandcampUpstreamError,
   OutboundLimiter,
@@ -26,7 +38,11 @@ const USER_AGENT =
 const MAX_REDIRECTS = 3;
 
 const HOUR_MS = 60 * 60 * 1000;
-const CACHE_VERSION = "v1";
+const CACHE_VERSION = "v2";
+
+export interface BandcampCallOptions {
+  signal?: AbortSignal;
+}
 
 function readPositiveIntEnv(name: string, fallback: number): number {
   const value = Number(process.env[name]);
@@ -104,6 +120,8 @@ const RELEASE_PAGE_CACHE_TTL_MS = readPositiveIntEnv(
   12 * HOUR_MS
 );
 const SEARCH_CACHE_TTL_MS = readPositiveIntEnv("BANDCAMP_SEARCH_CACHE_TTL_MS", 2 * HOUR_MS);
+const CACHE_STALE_TTL_MS = readPositiveIntEnv("BANDCAMP_CACHE_STALE_TTL_MS", HOUR_MS);
+const OPERATION_TIMEOUT_MS = readPositiveIntEnv("BANDCAMP_OPERATION_TIMEOUT_MS", 55_000);
 
 /**
  * One shared, byte-capped cache for every low-level Bandcamp call.
@@ -124,12 +142,19 @@ function cacheKey(...parts: Array<string | number>): string {
 
 function normalizeUrlForCache(input: string): string {
   try {
-    const url = new URL(input.trim());
-    url.hash = "";
-    return url.toString();
+    return canonicalizeBandcampUrl(input);
   } catch {
     return input.trim();
   }
+}
+
+function operationSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
 export function clearBandcampCaches(): void {
@@ -153,14 +178,21 @@ export class UserError extends Error {
   }
 }
 
+class BandcampInvalidResponseError extends BandcampUpstreamError {
+  constructor(message: string) {
+    super(message);
+    this.name = "BandcampInvalidResponseError";
+  }
+}
+
 function isBandcampHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   return host === "bandcamp.com" || host.endsWith(".bandcamp.com");
 }
 
 /**
- * Validates a user-supplied URL and constrains it to Bandcamp over http(s).
- * This blocks SSRF against localhost, private networks, and file:/data: schemes.
+ * Validates a user-supplied URL and upgrades Bandcamp HTTP URLs to HTTPS.
+ * Host/protocol/port checks block SSRF and keep credentials off plaintext HTTP.
  */
 function validateBandcampUrl(input: string): URL {
   let parsed: URL;
@@ -178,6 +210,13 @@ function validateBandcampUrl(input: string): URL {
   }
   if (parsed.port && parsed.port !== "80" && parsed.port !== "443") {
     throw new UserError("Please enter a valid Bandcamp track or album URL.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new UserError("Bandcamp URLs must not contain credentials.");
+  }
+  if (parsed.protocol === "http:") {
+    parsed.protocol = "https:";
+    parsed.port = "";
   }
   return parsed;
 }
@@ -238,30 +277,21 @@ async function fetchBandcamp(url: URL, opts: SafeFetchOptions = {}): Promise<Res
       } catch {
         throw new UserError("Bandcamp returned an invalid redirect.");
       }
-      if (
-        (next.protocol !== "http:" && next.protocol !== "https:") ||
-        !isBandcampHost(next.hostname)
-      ) {
+      try {
+        current = validateBandcampUrl(next.toString());
+      } catch {
         throw new UserError("Bandcamp redirected to an unexpected location.");
       }
-      current = next;
       continue;
     }
 
+    if (!res.url) {
+      Object.defineProperty(res, "url", { value: current.toString() });
+    }
     return res;
   }
 
   throw new UserError("Too many redirects while contacting Bandcamp.");
-}
-
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
 }
 
 function detailsCacheKey(key: string): string {
@@ -276,158 +306,44 @@ function cacheReleaseDetails(key: string, details: ReleaseDetails) {
   bandcampCache.set(detailsCacheKey(key), details);
 }
 
-interface ParsedReleasePage {
-  tralbumType: "a" | "t";
-  tralbumId: number;
-  title: string;
-  artist: string;
-  artUrl?: string;
-  albumUrl?: string | null;
-  tags: string[];
-  tracks: TrackItem[];
+interface ParsedReleasePage extends ParsedBandcampReleasePage {
+  /** Final URL after Bandcamp redirects, used for canonical collector requests. */
+  resolvedUrl: string;
 }
 
-export async function parseBandcampReleasePage(inputUrl: string): Promise<ParsedReleasePage> {
+export async function parseBandcampReleasePage(
+  inputUrl: string,
+  options: BandcampCallOptions = {}
+): Promise<ParsedReleasePage> {
   const parsedUrl = validateBandcampUrl(inputUrl);
   const key = cacheKey("page", normalizeUrlForCache(parsedUrl.toString()));
 
   return bandcampCache.getOrLoad(
     key,
-    () => parseBandcampReleasePageUncached(parsedUrl),
+    () => parseBandcampReleasePageUncached(parsedUrl, options.signal),
     RELEASE_PAGE_CACHE_TTL_MS
   );
 }
 
 async function parseBandcampReleasePageUncached(
-  parsedUrl: URL
+  parsedUrl: URL,
+  signal?: AbortSignal
 ): Promise<ParsedReleasePage> {
-  const res = await fetchBandcamp(parsedUrl);
+  const res = await fetchBandcamp(parsedUrl, { signal });
 
   if (!res.ok) {
-    throw new UserError(`Failed to fetch Bandcamp page (HTTP ${res.status}).`);
+    throw new BandcampUpstreamError(`Failed to fetch Bandcamp page (HTTP ${res.status}).`);
   }
 
-  const html = await res.text();
-
-  // 1. Parse bc-page-properties or data-tralbum
-  const propMatch =
-    html.match(/name="bc-page-properties"\s+content="([^"]+)"/i) ||
-    html.match(/content="([^"]+)"\s+name="bc-page-properties"/i);
-
-  const tralbumAttrMatch = html.match(/data-tralbum="([^"]+)"/i);
-
-  let tralbumData: any = null;
-  if (tralbumAttrMatch) {
-    try {
-      tralbumData = JSON.parse(decodeHtmlEntities(tralbumAttrMatch[1]));
-    } catch {
-      // ignore fallback
+  try {
+    const parsed = parseBandcampReleaseHtml(await res.text(), res.url || parsedUrl.toString());
+    return { ...parsed, resolvedUrl: res.url || parsedUrl.toString() };
+  } catch (error) {
+    if (error instanceof BandcampParseError) {
+      throw new BandcampInvalidResponseError("Bandcamp returned an invalid release page.");
     }
+    throw error;
   }
-
-  let itemType: "a" | "t" | null = null;
-  let itemId: number | null = null;
-
-  if (propMatch) {
-    try {
-      const props = JSON.parse(decodeHtmlEntities(propMatch[1]));
-      if (props.item_type === "a" || props.item_type === "t") {
-        itemType = props.item_type;
-      }
-      if (typeof props.item_id === "number") {
-        itemId = props.item_id;
-      }
-    } catch {
-      // fallback to tralbumData
-    }
-  }
-
-  if ((!itemType || !itemId) && tralbumData) {
-    itemType = tralbumData.item_type === "track" || tralbumData.item_type === "t" ? "t" : "a";
-    itemId = Number(tralbumData.id);
-  }
-
-  if (!itemType || !itemId) {
-    throw new UserError("Could not detect a Bandcamp track or album on that URL.");
-  }
-
-  // 2. Title & Artist
-  let title = tralbumData?.current?.title || "";
-  let artist = tralbumData?.artist || "";
-
-  if (!title) {
-    const ogTitleMatch =
-      html.match(/property="og:title"\s+content="([^"]+)"/i) ||
-      html.match(/content="([^"]+)"\s+property="og:title"/i);
-    if (ogTitleMatch) {
-      const fullOg = decodeHtmlEntities(ogTitleMatch[1]);
-      const byParts = fullOg.split(/,\s*by\s+/i);
-      title = byParts[0] || fullOg;
-      if (!artist && byParts[1]) artist = byParts[1];
-    }
-  }
-
-  // 3. Artwork
-  let artUrl: string | undefined;
-  if (tralbumData?.art_id) {
-    artUrl = `https://f4.bcbits.com/img/a${tralbumData.art_id}_16.jpg`;
-  } else {
-    const ogImageMatch =
-      html.match(/property="og:image"\s+content="([^"]+)"/i) ||
-      html.match(/content="([^"]+)"\s+property="og:image"/i);
-    if (ogImageMatch) artUrl = decodeHtmlEntities(ogImageMatch[1]);
-  }
-
-  // 4. Tags
-  const tags: string[] = [];
-  const tagSeen = new Set<string>();
-  const tagRegex = /<a[^>]+class="[^"]*\btag\b[^"]*"[^>]*>([\s\S]*?)<\/a>/gi;
-  let tagMatch: RegExpExecArray | null;
-  while ((tagMatch = tagRegex.exec(html)) !== null) {
-    const rawTag = decodeHtmlEntities(tagMatch[1].replace(/<[^>]+>/g, "").trim()).toLowerCase();
-    if (rawTag && !tagSeen.has(rawTag)) {
-      tagSeen.add(rawTag);
-      tags.push(rawTag);
-    }
-  }
-
-  // 5. Tracks from data-tralbum
-  const tracks: TrackItem[] = [];
-  if (Array.isArray(tralbumData?.trackinfo)) {
-    for (let i = 0; i < tralbumData.trackinfo.length; i++) {
-      const t = tralbumData.trackinfo[i];
-      const streamUrl = t?.file?.["mp3-128"] || "";
-      if (!streamUrl) continue;
-      tracks.push({
-        id: Number(t.track_id || t.id || i + 1),
-        title: String(t.title || `Track ${i + 1}`),
-        artist: t.artist || artist || null,
-        trackNumber: Number(t.track_num || i + 1),
-        duration: Number(t.duration || 0),
-        streamUrl: streamUrl.startsWith("//") ? `https:${streamUrl}` : streamUrl,
-      });
-    }
-  }
-
-  // 6. Parent album URL if this is a track page
-  let albumUrl: string | null = null;
-  if (itemType === "t") {
-    const albumHrefMatch = html.match(/href="(\/album\/[^"?#]+)"/i);
-    if (albumHrefMatch) {
-      albumUrl = `${parsedUrl.origin}${albumHrefMatch[1]}`;
-    }
-  }
-
-  return {
-    tralbumType: itemType,
-    tralbumId: itemId,
-    title: title || "Untitled Release",
-    artist: artist || "Unknown Artist",
-    artUrl,
-    albumUrl,
-    tags,
-    tracks,
-  };
 }
 
 interface RawCollector {
@@ -442,7 +358,8 @@ export async function fetchReleaseCollectors(
   originHost: string,
   tralbumType: "a" | "t",
   tralbumId: number,
-  count = 500
+  count = 500,
+  options: BandcampCallOptions = {}
 ): Promise<RawCollector[]> {
   const key = cacheKey(
     "collectors",
@@ -452,36 +369,30 @@ export async function fetchReleaseCollectors(
     count
   );
 
-  try {
-    return await bandcampCache.getOrLoad(
-      key,
-      async () => {
-        const result = await fetchReleaseCollectorsUncached(
-          originHost,
-          tralbumType,
-          tralbumId,
-          count
-        );
-        if (result === null) {
-          throw new Error("Failed to fetch Bandcamp collectors");
-        }
-        return result;
-      },
-      BANDCAMP_CACHE_TTL_MS
-    );
-  } catch (error) {
-    if (error instanceof BandcampRateLimitError || error instanceof BandcampUpstreamError) {
-      throw error;
-    }
-    return [];
-  }
+  return bandcampCache.getOrLoadStaleWhileRevalidate(
+    key,
+    async () => {
+      const result = await fetchReleaseCollectorsUncached(
+        originHost,
+        tralbumType,
+        tralbumId,
+        count,
+        options.signal
+      );
+      if (result === null) throw new BandcampUpstreamError("Failed to fetch Bandcamp collectors.");
+      return result;
+    },
+    BANDCAMP_CACHE_TTL_MS,
+    CACHE_STALE_TTL_MS
+  );
 }
 
 async function fetchReleaseCollectorsUncached(
   originHost: string,
   tralbumType: "a" | "t",
   tralbumId: number,
-  count = 500
+  count = 500,
+  signal?: AbortSignal
 ): Promise<RawCollector[] | null> {
   const endpoint = new URL(`https://${originHost}/api/tralbumcollectors/2/thumbs`);
   const res = await fetchBandcamp(endpoint, {
@@ -494,23 +405,51 @@ async function fetchReleaseCollectorsUncached(
       tralbum_id: tralbumId,
       count,
     }),
+    signal,
   });
 
-  if (!res.ok) return null;
+  if (!res.ok) throw new BandcampUpstreamError("Failed to fetch Bandcamp collectors.");
   const data: any = await res.json();
-  return Array.isArray(data?.results) ? data.results : [];
+  if (!Array.isArray(data?.results)) {
+    throw new BandcampUpstreamError("Bandcamp returned an invalid collectors response.");
+  }
+  return data.results;
 }
 
 interface CachedFanCollection {
   count: number;
+  complete: boolean;
   data: any;
 }
 
-export async function fetchFanCollection(fanId: number, count: number): Promise<any> {
+function fanCacheSatisfies(entry: CachedFanCollection, count: number): boolean {
+  return entry.count >= count || entry.complete;
+}
+
+export async function fetchFanCollection(
+  fanId: number,
+  count: number,
+  options: BandcampCallOptions = {}
+): Promise<any> {
   const key = cacheKey("fan", fanId);
+  const load = async (): Promise<CachedFanCollection> => {
+    const data = await fetchFanCollectionUncached(fanId, count, options.signal);
+    return {
+      count: fanCollectionDepth(data, count),
+      complete: fanCollectionIsComplete(data, count),
+      data,
+    };
+  };
+
   const cached = bandcampCache.get(key) as CachedFanCollection | null;
-  if (cached && cached.count >= count) {
-    return sliceFanCollection(cached, count);
+  if (cached && fanCacheSatisfies(cached, count)) {
+    const value = await bandcampCache.getOrLoadStaleWhileRevalidate(
+      key,
+      load,
+      BANDCAMP_CACHE_TTL_MS,
+      CACHE_STALE_TTL_MS
+    );
+    return sliceFanCollection(value, count);
   }
 
   // Serialise depth upgrades for a single fan. Two concurrent searches asking
@@ -520,16 +459,18 @@ export async function fetchFanCollection(fanId: number, count: number): Promise<
     .catch(() => undefined)
     .then(async () => {
       const current = bandcampCache.get(key) as CachedFanCollection | null;
-      if (current && current.count >= count) {
-        return sliceFanCollection(current, count);
+      if (current && fanCacheSatisfies(current, count)) {
+        const value = await bandcampCache.getOrLoadStaleWhileRevalidate(
+          key,
+          load,
+          BANDCAMP_CACHE_TTL_MS,
+          CACHE_STALE_TTL_MS
+        );
+        return sliceFanCollection(value, count);
       }
-
-      const data = await fetchFanCollectionUncached(fanId, count);
-      if (!data) return null;
-
-      const entry: CachedFanCollection = { count, data };
-      bandcampCache.set(key, entry);
-      return sliceFanCollection(entry, count);
+      const value = await load();
+      bandcampCache.set(key, value, BANDCAMP_CACHE_TTL_MS);
+      return sliceFanCollection(value, count);
     });
 
   fanCollectionLocks.set(fanId, task);
@@ -548,7 +489,11 @@ function sliceFanCollection(entry: CachedFanCollection, count: number): any {
   return { ...entry.data, items: entry.data.items.slice(0, count) };
 }
 
-async function fetchFanCollectionUncached(fanId: number, count: number): Promise<any> {
+async function fetchFanCollectionUncached(
+  fanId: number,
+  count: number,
+  signal?: AbortSignal
+): Promise<any> {
   const endpoint = new URL("https://bandcamp.com/api/fancollection/1/collection_items");
   const res = await fetchBandcamp(endpoint, {
     method: "POST",
@@ -560,22 +505,29 @@ async function fetchFanCollectionUncached(fanId: number, count: number): Promise
       older_than_token: "2145916799::t",
       count,
     }),
+    signal,
   });
 
-  if (!res.ok) return null;
-  return await res.json();
+  if (!res.ok) throw new BandcampUpstreamError("Failed to fetch a Bandcamp fan collection.");
+  const data: any = await res.json();
+  if (!data || !Array.isArray(data.items)) {
+    throw new BandcampUpstreamError("Bandcamp returned an invalid fan collection response.");
+  }
+  return data;
 }
 
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
-  worker: (item: T, index: number) => Promise<R>
+  worker: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
 
   async function runWorker() {
     while (cursor < items.length) {
+      throwIfAborted(signal);
       const idx = cursor++;
       results[idx] = await worker(items[idx], idx);
     }
@@ -602,7 +554,22 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
-export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreResponse> {
+function finiteNumber(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export async function exploreBandcamp(
+  req: ExploreRequest,
+  options: BandcampCallOptions = {}
+): Promise<ExploreResponse> {
+  return exploreBandcampWithSignal(req, operationSignal(options.signal));
+}
+
+async function exploreBandcampWithSignal(
+  req: ExploreRequest,
+  signal: AbortSignal
+): Promise<ExploreResponse> {
   const rawUrl = typeof req.url === "string" ? req.url.trim() : "";
   if (!rawUrl) {
     throw new UserError("Please provide a Bandcamp track or album URL.");
@@ -610,14 +577,15 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
 
   const seedUrl = validateBandcampUrl(rawUrl);
   let activeUrl = seedUrl.toString();
-  let releasePage = await parseBandcampReleasePage(activeUrl);
-  const host = seedUrl.host;
+  let releasePage = await parseBandcampReleasePage(activeUrl, { signal });
+  const host = new URL(releasePage.resolvedUrl).host;
 
   let collectors = await fetchReleaseCollectors(
     host,
     releasePage.tralbumType,
     releasePage.tralbumId,
-    500
+    500,
+    { signal }
   );
   let usedAlbumFallback = false;
 
@@ -625,12 +593,13 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
   const parentAlbumUrl = releasePage.albumUrl;
   if (collectors.length === 0 && releasePage.tralbumType === "t" && parentAlbumUrl) {
     try {
-      const albumPage = await parseBandcampReleasePage(parentAlbumUrl);
+      const albumPage = await parseBandcampReleasePage(parentAlbumUrl, { signal });
       const albumCollectors = await fetchReleaseCollectors(
-        new URL(parentAlbumUrl).host,
+        new URL(albumPage.resolvedUrl).host,
         albumPage.tralbumType,
         albumPage.tralbumId,
-        500
+        500,
+        { signal }
       );
       if (albumCollectors.length > 0) {
         releasePage = albumPage;
@@ -638,8 +607,12 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
         activeUrl = parentAlbumUrl;
         usedAlbumFallback = true;
       }
-    } catch {
-      // Keep original result if fallback fails
+    } catch (error) {
+      throwIfAborted(signal);
+      if (error instanceof BandcampRateLimitError || error instanceof BandcampUpstreamError) {
+        throw error;
+      }
+      // Keep the original track result when optional parent metadata is unusable.
     }
   }
 
@@ -672,20 +645,27 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
       : sampleArrayRandomly(collectors, desiredFanCount);
 
   let fanRateLimitError: BandcampRateLimitError | null = null;
+  const fanErrors: unknown[] = [];
   const fanCollections = await mapWithConcurrency(selectedFans, 8, async (fan) => {
+    throwIfAborted(signal);
     if (fanRateLimitError) return { fan, data: null };
     try {
-      const data = await fetchFanCollection(fan.fan_id, freshnessCount);
+      const data = await fetchFanCollection(fan.fan_id, freshnessCount, { signal });
       return { fan, data };
     } catch (error) {
+      throwIfAborted(signal);
       if (error instanceof BandcampRateLimitError) {
         fanRateLimitError ??= error;
+      } else {
+        fanErrors.push(error);
       }
       return { fan, data: null };
     }
-  });
+  }, signal);
 
   if (fanRateLimitError) throw fanRateLimitError;
+  throwIfAborted(signal);
+  if (fanErrors.length === selectedFans.length && fanErrors.length > 0) throw fanErrors[0];
 
   const releaseMap = new Map<string, DiscoveredRelease>();
   const seedId = releasePage.tralbumId;
@@ -710,18 +690,18 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
       const key = `${tralbumType}${tralbumId}`;
 
       // Parse tracks from collection response's `tracklists` dictionary
-      const rawTracks = tracklists[key] || [];
+      const rawTracks = Array.isArray(tracklists[key]) ? tracklists[key].slice(0, 500) : [];
       const parsedTracks: TrackItem[] = [];
       for (let i = 0; i < rawTracks.length; i++) {
         const rt = rawTracks[i];
         const streamUrl = rt?.file?.["mp3-128"];
         if (!streamUrl) continue;
         parsedTracks.push({
-          id: Number(rt.id || tralbumId),
+          id: finiteNumber(rt.id, tralbumId),
           title: String(rt.title || item.featured_track_title || item.item_title || "Untitled"),
           artist: rt.artist || item.band_name || null,
-          trackNumber: Number(rt.track_number || item.featured_track_number || i + 1),
-          duration: Number(rt.duration || item.featured_track_duration || 0),
+          trackNumber: finiteNumber(rt.track_number || item.featured_track_number, i + 1),
+          duration: finiteNumber(rt.duration || item.featured_track_duration, 0),
           streamUrl,
         });
       }
@@ -822,24 +802,30 @@ export async function exploreBandcamp(req: ExploreRequest): Promise<ExploreRespo
     seed,
     releases,
     mockMode: false,
+    ...(fanErrors.length > 0
+      ? { warnings: [`${fanErrors.length} fan collection(s) could not be loaded.`] }
+      : {}),
   };
 }
 
 const RELEASE_KEY_PATTERN = /^[at]\d+$/;
 
-export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<DetailsResponse> {
-  const items = Array.isArray(req.items) ? req.items.slice(0, 20) : [];
+export async function fetchBatchReleaseDetails(
+  req: DetailsRequest,
+  options: BandcampCallOptions = {}
+): Promise<DetailsResponse> {
+  const items = dedupeDetailItems(
+    (Array.isArray(req.items) ? req.items : []).filter(
+      (item): item is { key: string; itemUrl: string } =>
+        Boolean(item) && typeof item === "object" && RELEASE_KEY_PATTERN.test(item.key)
+    )
+  ).slice(0, 20);
   const details: Record<string, ReleaseDetails> = Object.create(null);
+  const signal = operationSignal(options.signal);
 
   await mapWithConcurrency(items, 8, async (item) => {
-    if (!item || typeof item !== "object") return;
-
-    // Never trust a client-supplied cache key: require the canonical "a<id>"/"t<id>"
-    // shape and only ever write to the cache under the key derived from the page.
-    const requestedKey = typeof item.key === "string" && RELEASE_KEY_PATTERN.test(item.key)
-      ? item.key
-      : null;
-    if (!requestedKey) return;
+    throwIfAborted(signal);
+    const requestedKey = item.key;
 
     const cached = getCachedReleaseDetails(requestedKey);
     if (cached) {
@@ -847,14 +833,13 @@ export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<Det
       return;
     }
 
-    if (typeof item.itemUrl !== "string" || !item.itemUrl.trim()) {
-      details[requestedKey] = { key: requestedKey, tags: [], tracks: [] };
-      return;
-    }
+    if (typeof item.itemUrl !== "string" || !item.itemUrl.trim()) return;
 
     try {
-      const parsed = await parseBandcampReleasePage(item.itemUrl);
+      const parsed = await parseBandcampReleasePage(item.itemUrl, { signal });
       const derivedKey = `${parsed.tralbumType}${parsed.tralbumId}`;
+      if (derivedKey !== requestedKey) return;
+
       const entry: ReleaseDetails = {
         key: derivedKey,
         tags: parsed.tags,
@@ -862,22 +847,13 @@ export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<Det
         numStreamableTracks: parsed.tracks.length > 0 ? parsed.tracks.length : undefined,
       };
       cacheReleaseDetails(derivedKey, entry);
-
-      // Only answer for the key that actually matches the fetched release, so a
-      // crafted key/itemUrl pair cannot poison another release's cached details.
-      details[requestedKey] =
-        derivedKey === requestedKey ? entry : { key: requestedKey, tags: [], tracks: [] };
+      details[requestedKey] = entry;
     } catch (error) {
-      if (error instanceof BandcampRateLimitError || error instanceof BandcampUpstreamError) {
-        throw error;
-      }
-      details[requestedKey] = {
-        key: requestedKey,
-        tags: [],
-        tracks: [],
-      };
+      throwIfAborted(signal);
+      if (error instanceof BandcampInvalidResponseError || error instanceof UserError) return;
+      throw error;
     }
-  });
+  }, signal);
 
   return {
     details,
@@ -885,77 +861,36 @@ export async function fetchBatchReleaseDetails(req: DetailsRequest): Promise<Det
   };
 }
 
-export async function searchBandcampReleases(query: string): Promise<SearchResultItem[]> {
+export async function searchBandcampReleases(
+  query: string,
+  options: BandcampCallOptions = {}
+): Promise<SearchResultItem[]> {
   const q = typeof query === "string" ? query.trim().slice(0, 100) : "";
   if (!q) return [];
 
   const key = cacheKey("search", q.toLowerCase());
-
-  try {
-    return await bandcampCache.getOrLoad(
-      key,
-      async () => {
-        const results = await searchBandcampReleasesUncached(q);
-        if (results === null) throw new Error("Failed to search Bandcamp");
-        return results;
-      },
-      SEARCH_CACHE_TTL_MS
-    );
-  } catch (error) {
-    if (error instanceof BandcampRateLimitError || error instanceof BandcampUpstreamError) {
-      throw error;
-    }
-    return [];
-  }
+  return bandcampCache.getOrLoadStaleWhileRevalidate(
+    key,
+    () => searchBandcampReleasesUncached(q, options.signal),
+    SEARCH_CACHE_TTL_MS,
+    Math.min(CACHE_STALE_TTL_MS, 15 * 60_000)
+  );
 }
 
 async function searchBandcampReleasesUncached(
-  q: string
-): Promise<SearchResultItem[] | null> {
+  q: string,
+  signal?: AbortSignal
+): Promise<SearchResultItem[]> {
   const searchUrl = new URL(`https://bandcamp.com/search?q=${encodeURIComponent(q)}`);
-  const res = await fetchBandcamp(searchUrl);
-  if (!res.ok) return null;
+  const res = await fetchBandcamp(searchUrl, { signal });
+  if (!res.ok) throw new BandcampUpstreamError("Failed to search Bandcamp.");
 
-  const html = await res.text();
-  const results: SearchResultItem[] = [];
-
-  const itemRegex = /<li class="searchresult data-search"[\s\S]*?<\/li>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = itemRegex.exec(html)) !== null && results.length < 8) {
-    const block = match[0];
-    const typeMatch = block.match(/<div class="itemtype">\s*(ALBUM|TRACK)\s*<\/div>/i);
-    if (!typeMatch) continue;
-    const type: "a" | "t" = typeMatch[1].toUpperCase() === "ALBUM" ? "a" : "t";
-
-    const headingMatch = block.match(/<div class="heading">\s*<a href="([^"?]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!headingMatch) continue;
-
-    const url = headingMatch[1].trim();
-    const title = decodeHtmlEntities(headingMatch[2].replace(/<[^>]+>/g, "").trim());
-
-    const subheadMatch = block.match(/<div class="subhead">([\s\S]*?)<\/div>/i);
-    let artist = "";
-    if (subheadMatch) {
-      artist = decodeHtmlEntities(
-        subheadMatch[1]
-          .replace(/<[^>]+>/g, "")
-          .replace(/^\s*by\s+/i, "")
-          .trim()
-      );
+  try {
+    return parseBandcampSearchHtml(await res.text()).slice(0, 8);
+  } catch (error) {
+    if (error instanceof BandcampParseError) {
+      throw new BandcampInvalidResponseError("Bandcamp returned an invalid search page.");
     }
-
-    const artMatch = block.match(/<img src="([^"]+)"/i);
-    const artUrl = artMatch ? artMatch[1] : "";
-
-    results.push({
-      type,
-      title,
-      artist: artist || "Unknown Artist",
-      url,
-      artUrl,
-      info: type === "a" ? "Album" : "Track",
-    });
+    throw error;
   }
-
-  return results;
 }

@@ -24,7 +24,6 @@ import {
   buildMockSearchResults,
   generateMockWavAudio,
 } from "./mock";
-import type { DetailsRequest, ExploreRequest } from "./types";
 
 const cliMockFlag = process.argv.includes("--mock");
 const envMockFlag =
@@ -42,25 +41,6 @@ const cliPort =
 const PORT = cliPort || Number(process.env.PORT || 3000);
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const MAX_BODY_BYTES = 1_000_000;
-
-interface BandcampCallOptions {
-  signal: AbortSignal;
-}
-// The Bandcamp/outbound work adds these optional options in its integration
-// branch. These call-site types keep this branch independently type-checkable
-// while forwarding cancellation immediately when the new signatures land.
-type ExploreBandcampFn = (
-  request: ExploreRequest,
-  options: BandcampCallOptions
-) => ReturnType<typeof exploreBandcamp>;
-type DetailsBandcampFn = (
-  request: DetailsRequest,
-  options: BandcampCallOptions
-) => ReturnType<typeof fetchBatchReleaseDetails>;
-type SearchBandcampFn = (
-  query: string,
-  options: BandcampCallOptions
-) => ReturnType<typeof searchBandcampReleases>;
 
 // --- Frontend bundle cache (avoid rebuilding on every request in production) ---
 let cachedFrontendJs: Promise<string> | null = null;
@@ -452,7 +432,7 @@ async function routeRequest(
         return jsonResponse(buildMockExploreResponse(body));
       }
 
-      const result = await (exploreBandcamp as ExploreBandcampFn)(body, { signal: req.signal });
+      const result = await exploreBandcamp(body, { signal: req.signal });
       return jsonResponse(result);
     } catch (err) {
       return requestErrorResponse(err) ?? bandcampErrorResponse(err, "Failed to explore Bandcamp link.");
@@ -478,9 +458,7 @@ async function routeRequest(
         return jsonResponse(buildMockDetailsResponse(body));
       }
 
-      const result = await (fetchBatchReleaseDetails as DetailsBandcampFn)(body, {
-        signal: req.signal,
-      });
+      const result = await fetchBatchReleaseDetails(body, { signal: req.signal });
       return jsonResponse(result);
     } catch (err) {
       return requestErrorResponse(err) ?? bandcampErrorResponse(err, "Failed to fetch release details.");
@@ -505,9 +483,7 @@ async function routeRequest(
         return jsonResponse({ results: buildMockSearchResults(q), mockMode: true });
       }
 
-      const results = await (searchBandcampReleases as SearchBandcampFn)(q, {
-        signal: req.signal,
-      });
+      const results = await searchBandcampReleases(q, { signal: req.signal });
       return jsonResponse({ results, mockMode: false });
     } catch (err) {
       if (err instanceof BandcampRateLimitError || err instanceof BandcampUpstreamError) {

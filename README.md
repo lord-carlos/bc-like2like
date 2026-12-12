@@ -59,9 +59,10 @@ Defaults:
 - **30 seconds** maximum shared cooldown after a Bandcamp `429`
 - **15 seconds** per attempt, including response body reads
 - **60 seconds** overall deadline for a fetch/retry operation
+- **55 seconds** overall deadline for an explore/details/search operation
 - **8 MiB** maximum buffered Bandcamp response body
 
-Override these with `BANDCAMP_REQUESTS_PER_SECOND`, `BANDCAMP_MAX_CONCURRENT_OUTBOUND`, `BANDCAMP_MAX_OUTBOUND_QUEUE_SIZE`, `BANDCAMP_MAX_RETRIES`, `BANDCAMP_RETRY_BASE_MS`, `BANDCAMP_RETRY_MAX_MS`, `BANDCAMP_RATE_LIMIT_COOLDOWN_MS`, `BANDCAMP_REQUEST_TIMEOUT_MS`, `BANDCAMP_RETRY_DEADLINE_MS`, and `BANDCAMP_RESPONSE_MAX_BYTES`.
+Override these with `BANDCAMP_REQUESTS_PER_SECOND`, `BANDCAMP_MAX_CONCURRENT_OUTBOUND`, `BANDCAMP_MAX_OUTBOUND_QUEUE_SIZE`, `BANDCAMP_MAX_RETRIES`, `BANDCAMP_RETRY_BASE_MS`, `BANDCAMP_RETRY_MAX_MS`, `BANDCAMP_RATE_LIMIT_COOLDOWN_MS`, `BANDCAMP_REQUEST_TIMEOUT_MS`, `BANDCAMP_RETRY_DEADLINE_MS`, `BANDCAMP_OPERATION_TIMEOUT_MS`, and `BANDCAMP_RESPONSE_MAX_BYTES`.
 
 The inbound per-IP API limits are configurable with `API_RATE_LIMIT_WINDOW_MS`, `API_RATE_LIMIT_EXPLORE`, `API_RATE_LIMIT_DETAILS`, `API_RATE_LIMIT_SEARCH`, `API_RATE_LIMIT_MOCK_AUDIO`, and `API_RATE_LIMIT_APP_JS`.
 
@@ -86,7 +87,9 @@ Defaults:
 - **12 hours** for release pages
 - **2 hours** for autocomplete search results
 
-Override them with `BANDCAMP_CACHE_MAX_BYTES`, `BANDCAMP_CACHE_MAX_ENTRIES`, `BANDCAMP_CACHE_TTL_MS`, `BANDCAMP_PAGE_CACHE_TTL_MS`, and `BANDCAMP_SEARCH_CACHE_TTL_MS`. The cache is per server process and is lost on restart.
+Collector, fan-collection, and search entries use stale-while-revalidate: expired data is served immediately while one background request refreshes it. Stale data remains available for up to **1 hour** by default, configurable with `BANDCAMP_CACHE_STALE_TTL_MS`. Parser and upstream failures are never cached as successful empty results.
+
+Override cache settings with `BANDCAMP_CACHE_MAX_BYTES`, `BANDCAMP_CACHE_MAX_ENTRIES`, `BANDCAMP_CACHE_TTL_MS`, `BANDCAMP_PAGE_CACHE_TTL_MS`, `BANDCAMP_SEARCH_CACHE_TTL_MS`, and `BANDCAMP_CACHE_STALE_TTL_MS`. The cache is per server process and is lost on restart.
 
 ## Docker Compose
 

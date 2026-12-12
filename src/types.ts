@@ -68,6 +68,8 @@ export interface ExploreResponse {
   seed: SeedInfo;
   releases: DiscoveredRelease[];
   mockMode: boolean;
+  /** Non-fatal upstream failures, such as a subset of fan collections being unavailable. */
+  warnings?: string[];
 }
 
 export interface DetailsRequest {

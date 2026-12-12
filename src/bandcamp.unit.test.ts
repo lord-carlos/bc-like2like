@@ -71,7 +71,7 @@ describe("parseBandcampReleasePage", () => {
 
     await expect(
       parseBandcampReleasePage("https://artist.bandcamp.com/album/unknown")
-    ).rejects.toThrow("Could not detect");
+    ).rejects.toThrow("Bandcamp returned an invalid release page");
   });
 
   test("falls back to data-tralbum metadata and parses tracks", async () => {
@@ -81,6 +81,7 @@ describe("parseBandcampReleasePage", () => {
       current: { title: "Neon Track" },
       artist: "Neon Artist",
       art_id: 77,
+      album_url: "/album/parent-album",
       trackinfo: [
         {
           id: 901,
@@ -129,7 +130,13 @@ describe("exploreBandcamp album fallback", () => {
     const trackPage = `<html><head>
       <meta name="bc-page-properties" content="${encodedProperties({ item_type: "t", item_id: 55 })}">
       <meta property="og:title" content="Lone Track, by Seed Artist">
-    </head><body><a href="/album/parent-album">Parent</a></body></html>`;
+    </head><body>
+      <script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "MusicRecording",
+        inAlbum: { "@type": "MusicAlbum", "@id": "/album/parent-album" },
+      })}</script>
+    </body></html>`;
     const albumPage = `<html><head>
       <meta name="bc-page-properties" content="${encodedProperties({ item_type: "a", item_id: 56 })}">
       <meta property="og:title" content="Parent Album, by Seed Artist">
@@ -221,9 +228,7 @@ describe("searchBandcampReleases", () => {
         <div class="heading"><a href="https://testartist.bandcamp.com/track/single">Single</a></div>
         <div class="subhead">by Another Artist</div>
       </li>
-      <li class="searchresult data-search">
-        <div class="heading"><a href="https://testartist.bandcamp.com/album/skip">Skip</a></div>
-      </li>`;
+      `;
     globalThis.fetch = (async () => htmlResponse(html)) as unknown as typeof fetch;
 
     const results = await searchBandcampReleases("release");
@@ -261,14 +266,14 @@ describe("fetchBatchReleaseDetails key safety", () => {
     const unfetchable = await fetchBatchReleaseDetails({
       items: [{ key: "a1", itemUrl: "not a url" }],
     });
-    expect(unfetchable.details.a1).toEqual({ key: "a1", tags: [], tracks: [] });
+    expect(unfetchable.details.a1).toBeUndefined();
     expect(pageCalls(state.calls)).toHaveLength(0);
 
     // The page describes a2, so a request against a1 must not return its data.
     const mismatch = await fetchBatchReleaseDetails({
       items: [{ key: "a1", itemUrl }],
     });
-    expect(mismatch.details.a1).toEqual({ key: "a1", tags: [], tracks: [] });
+    expect(mismatch.details.a1).toBeUndefined();
     expect(pageCalls(state.calls)).toHaveLength(1);
 
     // The actual release is still cached under its canonical key.

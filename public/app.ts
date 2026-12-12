@@ -959,6 +959,9 @@ function applyExploreResponse(
   filterSection.classList.remove("hidden");
   resultsTable.classList.remove("hidden");
 
+  if (data.warnings && data.warnings.length > 0) {
+    showStatus(data.warnings.join(" "), "warning");
+  }
   applyFiltersAndRender({ rebuildTagCloud: true });
 }
 
@@ -1169,7 +1172,8 @@ async function loadProgressiveDetails(
     }
 
     if (gen === detailsLoadGeneration) {
-      if (stoppedEarly) {
+      const completed = !stoppedEarly && summarizeDetailsProgress(allReleases).pending === 0;
+      if (!completed) {
         detailsLoadingGeneration = null;
         tagProgressBadge.classList.remove("is-loading");
         tagProgressBadge.textContent = `Tags incomplete (${loadedCount}/${total})`;
@@ -1196,7 +1200,7 @@ async function loadProgressiveDetails(
       }
 
       if (options.isRetry) {
-        restoreFocusAfterDetailsRetry(!stoppedEarly);
+        restoreFocusAfterDetailsRetry(completed);
       }
     }
   } finally {
