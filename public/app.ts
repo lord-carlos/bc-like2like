@@ -26,6 +26,7 @@ import {
 } from "../src/searchState";
 import {
   defaultTableSortFor,
+  isNonDefaultTableSort,
   sortReleasesForTable,
   type TableSortColumn,
   type TableSortState,
@@ -1331,7 +1332,11 @@ function applyFiltersAndRender(options: RenderOptions = {}) {
     searchQueryText.trim() !== "" ||
     minTracksFilter !== null ||
     maxTracksFilter !== null ||
-    minSharedBuyers > 1;
+    minSharedBuyers > 1 ||
+    isNonDefaultTableSort(
+      tableSort,
+      currentSearchCore?.sortOrder ?? DEFAULT_SEARCH_CORE.sortOrder
+    );
   clearFiltersBtn.classList.toggle("hidden", !hasActiveFilter);
 
   withPreservedFocus(() => {
@@ -1646,15 +1651,20 @@ function withPreservedFocus(update: () => void) {
 
 /** Repaint one release's details-dependent cells without replacing its row. */
 function updateRowDetailsInPlace(rel: DiscoveredRelease) {
+  const multipleTracks = hasMultipleTracks(rel);
+
+  // Refined details can prove an album is actually a single track. Drop the
+  // expansion state even when the row is currently filtered out of the table,
+  // so returning to it later cannot restore a stale "expanded" drawer.
+  if (!multipleTracks) {
+    expandedAlbumKeys.delete(rel.key);
+  }
+
   const row = releaseRowElement(rel.key);
   if (!row) return;
 
-  const multipleTracks = hasMultipleTracks(rel);
-
-  // Refined details can prove an album is actually a single track. Remove any
-  // open tracklist drawer and its expansion state so nothing stale remains.
+  // Remove any open tracklist drawer now that the album is single-track.
   if (!multipleTracks) {
-    expandedAlbumKeys.delete(rel.key);
     row.classList.remove("expanded");
     drawerRowElement(rel.key)?.remove();
   }
@@ -2284,7 +2294,9 @@ document.addEventListener("keydown", (e) => {
     const tag = activeElement?.tagName.toLowerCase();
     if (activeElement && tag !== "button" && tag !== "summary") {
       e.preventDefault();
-      activeElement.click();
+      // Holding Space repeats keydown; activate the link/custom control only
+      // once so it cannot open a tab or toggle a checkbox on every repeat.
+      if (!e.repeat) activeElement.click();
     }
     return;
   }
