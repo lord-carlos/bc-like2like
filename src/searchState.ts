@@ -1,6 +1,7 @@
 import type { SortOrder, SupporterSampleMode } from "./types";
+import type { TableSortColumn } from "./tableSort";
 
-export type TableSortColumn = "shared" | "title" | "artist" | "tracks" | "duration";
+export type { TableSortColumn } from "./tableSort";
 
 /** The part of a search that is encoded in the URL and used to key cached results. */
 export interface SearchCore {
@@ -21,7 +22,8 @@ export interface FiltersState {
   minTracks: number | null;
   maxTracks: number | null;
   minSharedBuyers: number;
-  sortCol: TableSortColumn;
+  /** null keeps the discovery order returned by the server (newest/random). */
+  sortCol: TableSortColumn | null;
   sortAsc: boolean;
 }
 
@@ -174,9 +176,14 @@ export function normalizeFilters(input: Partial<FiltersState> | null | undefined
     typeof raw.maxTracks === "number" && Number.isFinite(raw.maxTracks) && raw.maxTracks > 0
       ? Math.floor(raw.maxTracks)
       : null;
-  const sortCol = TABLE_SORT_COLUMNS.includes(raw.sortCol as TableSortColumn)
-    ? (raw.sortCol as TableSortColumn)
-    : DEFAULT_FILTERS.sortCol;
+  // An explicit null is the "server order" sentinel and must survive history
+  // round-trips; a missing/invalid value falls back to the shared-buyers sort.
+  const sortCol =
+    raw.sortCol === null
+      ? null
+      : TABLE_SORT_COLUMNS.includes(raw.sortCol as TableSortColumn)
+        ? (raw.sortCol as TableSortColumn)
+        : DEFAULT_FILTERS.sortCol;
 
   return {
     query: typeof raw.query === "string" ? raw.query : "",
