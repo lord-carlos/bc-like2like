@@ -47,17 +47,21 @@ Then open **http://localhost:3000** and paste a Bandcamp track or album URL.
 
 ## Bandcamp Rate Limiting
 
-All Bandcamp API traffic stays on the server. Outbound requests share a process-wide pacer, so concurrent searches cannot burst past the configured rate. Bandcamp `429` responses trigger a shared cooldown, while network errors, `408`, and `5xx` responses use bounded exponential backoff with jitter.
+All Bandcamp API traffic stays on the server. Outbound requests share a process-wide pacer, so concurrent searches cannot burst past the configured rate. Bandcamp `429` responses trigger a shared cooldown, while network errors, timeouts, `408`, and `5xx` responses use bounded exponential backoff with jitter. The waiting queue is bounded and excess calls fail fast. Response bodies are fully buffered (up to a byte cap) before releasing their concurrency slot, and both body reads and retry backoff are covered by cancellation/deadline checks.
 
 Defaults:
 
 - **5 requests/second**
 - **24 concurrent outbound requests**
+- **128 queued outbound calls** (excess calls fail fast)
 - **4 retries** after the initial attempt
 - **500 ms** initial retry delay, capped at **15 seconds**
 - **30 seconds** maximum shared cooldown after a Bandcamp `429`
+- **15 seconds** per attempt, including response body reads
+- **60 seconds** overall deadline for a fetch/retry operation
+- **8 MiB** maximum buffered Bandcamp response body
 
-Override these with `BANDCAMP_REQUESTS_PER_SECOND`, `BANDCAMP_MAX_CONCURRENT_OUTBOUND`, `BANDCAMP_MAX_RETRIES`, `BANDCAMP_RETRY_BASE_MS`, `BANDCAMP_RETRY_MAX_MS`, and `BANDCAMP_RATE_LIMIT_COOLDOWN_MS`.
+Override these with `BANDCAMP_REQUESTS_PER_SECOND`, `BANDCAMP_MAX_CONCURRENT_OUTBOUND`, `BANDCAMP_MAX_OUTBOUND_QUEUE_SIZE`, `BANDCAMP_MAX_RETRIES`, `BANDCAMP_RETRY_BASE_MS`, `BANDCAMP_RETRY_MAX_MS`, `BANDCAMP_RATE_LIMIT_COOLDOWN_MS`, `BANDCAMP_REQUEST_TIMEOUT_MS`, `BANDCAMP_RETRY_DEADLINE_MS`, and `BANDCAMP_RESPONSE_MAX_BYTES`.
 
 The inbound per-IP API limits are configurable with `API_RATE_LIMIT_WINDOW_MS`, `API_RATE_LIMIT_EXPLORE`, `API_RATE_LIMIT_DETAILS`, `API_RATE_LIMIT_SEARCH`, `API_RATE_LIMIT_MOCK_AUDIO`, and `API_RATE_LIMIT_APP_JS`.
 

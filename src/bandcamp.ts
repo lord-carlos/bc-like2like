@@ -57,7 +57,15 @@ const outboundLimiter = new OutboundLimiter<Response>({
   retryBaseMs: readPositiveIntEnv("BANDCAMP_RETRY_BASE_MS", 500),
   retryMaxMs: readPositiveIntEnv("BANDCAMP_RETRY_MAX_MS", 15_000),
   rateLimitCooldownMs: readPositiveIntEnv("BANDCAMP_RATE_LIMIT_COOLDOWN_MS", 30_000),
+  maxQueueSize: readPositiveIntEnv("BANDCAMP_MAX_OUTBOUND_QUEUE_SIZE", 128),
+  requestTimeoutMs: readPositiveIntEnv("BANDCAMP_REQUEST_TIMEOUT_MS", 15_000),
+  retryDeadlineMs: readPositiveIntEnv("BANDCAMP_RETRY_DEADLINE_MS", 60_000),
 });
+
+const BANDCAMP_RESPONSE_MAX_BYTES = readPositiveIntEnv(
+  "BANDCAMP_RESPONSE_MAX_BYTES",
+  8 * 1024 * 1024
+);
 
 export function resetOutboundLimiterForTests(
   overrides: Partial<{
@@ -67,6 +75,9 @@ export function resetOutboundLimiterForTests(
     retryBaseMs: number;
     retryMaxMs: number;
     rateLimitCooldownMs: number;
+    maxQueueSize: number;
+    requestTimeoutMs: number;
+    retryDeadlineMs: number;
   }> = {}
 ): void {
   outboundLimiter.updateOptionsForTests({
@@ -74,6 +85,9 @@ export function resetOutboundLimiterForTests(
     maxRetries: 0,
     retryBaseMs: 0,
     rateLimitCooldownMs: 0,
+    maxQueueSize: 128,
+    requestTimeoutMs: 15_000,
+    retryDeadlineMs: 60_000,
     ...overrides,
   });
   outboundLimiter.resetForTests();
@@ -187,6 +201,7 @@ interface SafeFetchOptions {
   method?: string;
   body?: string;
   headers?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 /**
@@ -205,6 +220,11 @@ async function fetchBandcamp(url: URL, opts: SafeFetchOptions = {}): Promise<Res
         body: opts.body,
         headers: getHeaders(current.hostname, opts.headers),
         redirect: "manual",
+      },
+      globalThis.fetch,
+      {
+        signal: opts.signal,
+        maxResponseBytes: BANDCAMP_RESPONSE_MAX_BYTES,
       }
     );
 
