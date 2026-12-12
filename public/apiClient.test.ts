@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ApiError, apiFetch } from "./apiClient";
+import { ApiError, ApiTimeoutError, apiFetch, isAbortError } from "./apiClient";
 
 const realFetch = globalThis.fetch;
 
@@ -76,5 +76,96 @@ describe("apiFetch", () => {
     });
 
     expect(events).toEqual([1]);
+  });
+
+  test("aborts a hanging request after the timeout", async () => {
+    let capturedSignal: AbortSignal | undefined;
+
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        capturedSignal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      await apiFetch("/api/slow", { retries: 0, timeoutMs: 10 });
+      throw new Error("expected ApiTimeoutError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiTimeoutError);
+      expect((error as ApiTimeoutError).timeoutMs).toBe(10);
+    }
+
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  test("times out even when fetch ignores the abort signal", async () => {
+    globalThis.fetch = (() => new Promise(() => {})) as unknown as typeof fetch;
+
+    try {
+      await apiFetch("/api/slow", { retries: 0, timeoutMs: 10 });
+      throw new Error("expected ApiTimeoutError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiTimeoutError);
+    }
+  });
+
+  test("retries a timeout but stops within the retry budget", async () => {
+    let calls = 0;
+    const delays: number[] = [];
+
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      calls++;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      await apiFetch("/api/slow", {
+        retries: 1,
+        timeoutMs: 5,
+        sleepFn: async (ms) => {
+          delays.push(ms);
+        },
+      });
+      throw new Error("expected ApiTimeoutError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiTimeoutError);
+    }
+
+    expect(calls).toBe(2);
+    expect(delays).toEqual([500]);
+  });
+
+  test("does not retry or report a user-aborted request", async () => {
+    let calls = 0;
+    const controller = new AbortController();
+    controller.abort();
+
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls++;
+      if (init?.signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    try {
+      await apiFetch("/api/test", {
+        retries: 2,
+        signal: controller.signal,
+        sleepFn: async () => {},
+      });
+      throw new Error("expected AbortError");
+    } catch (error) {
+      expect(isAbortError(error)).toBe(true);
+    }
+
+    expect(calls).toBe(1);
   });
 });

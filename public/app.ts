@@ -1,4 +1,4 @@
-import { apiFetch, formatApiError, type ApiRetryEvent } from "./apiClient";
+import { apiFetch, formatApiError, isAbortError, type ApiRetryEvent } from "./apiClient";
 import { loadAppConfig, resolveMockState } from "./appConfig";
 import type {
   DetailsResponse,
@@ -98,6 +98,27 @@ let tableSort: TableSortState = defaultTableSortFor(DEFAULT_SEARCH_CORE.sortOrde
 
 // Progressive background details cancellation token
 let detailsLoadGeneration = 0;
+
+// In-flight explore/details requests. A new search, cached restoration, or
+// empty-state transition aborts the previous pair so stale responses cannot
+// populate the table.
+let exploreAbortController: AbortController | null = null;
+let detailsAbortController: AbortController | null = null;
+
+// Bound both stages so a stuck upstream request cannot leave the UI loading
+// forever. apiFetch applies the timeout to each attempt and still retries.
+const EXPLORE_TIMEOUT_MS = 60_000;
+const DETAILS_TIMEOUT_MS = 30_000;
+
+/** Starts a new request generation and cancels anything still in flight. */
+function beginRequestGeneration(): number {
+  detailsLoadGeneration++;
+  exploreAbortController?.abort();
+  exploreAbortController = null;
+  detailsAbortController?.abort();
+  detailsAbortController = null;
+  return detailsLoadGeneration;
+}
 
 // True once the initial page has started a search, so a late /api/config
 // response cannot replace it with the mock demo.
@@ -729,8 +750,9 @@ async function runExplore(options: ExploreRunOptions = {}) {
   }
 
   hasStartedSearch = true;
-  detailsLoadGeneration++;
-  const currentGen = detailsLoadGeneration;
+  const currentGen = beginRequestGeneration();
+  const exploreController = new AbortController();
+  exploreAbortController = exploreController;
 
   setExploreButtonLoading();
   showStatus(
@@ -755,15 +777,17 @@ async function runExplore(options: ExploreRunOptions = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(reqBody),
+      signal: exploreController.signal,
+      timeoutMs: EXPLORE_TIMEOUT_MS,
       onRetry: (event) => {
-        if (currentGen === detailsLoadGeneration) {
+        if (currentGen === detailsLoadGeneration && !exploreController.signal.aborted) {
           setExploreButtonLoading("Retrying…");
           showStatus(describeRetry(event), "warning");
         }
       },
     });
 
-    if (currentGen !== detailsLoadGeneration) return;
+    if (currentGen !== detailsLoadGeneration || exploreController.signal.aborted) return;
     setCachedSearchResult(searchCoreKey(core), exploreData);
 
     applyExploreResponse(core, exploreData, historyFilters);
@@ -772,16 +796,22 @@ async function runExplore(options: ExploreRunOptions = {}) {
       commitSearchHistory(core, readFiltersFromDom());
     }
 
-    // Launch progressive tag & album tracklist loading in batches
+    // Launch progressive tag & album tracklist loading in batches. The captured
+    // core.mock keeps every details batch in the same mode as this explore.
     if (allReleases.length > 0) {
-      loadProgressiveDetails(currentGen);
+      loadProgressiveDetails(currentGen, core.mock);
     }
   } catch (err: any) {
-    if (currentGen !== detailsLoadGeneration) return;
+    if (currentGen !== detailsLoadGeneration || exploreController.signal.aborted || isAbortError(err)) {
+      return;
+    }
     // Keep filter persistence pointed at the search that is still on screen.
     currentSearchCore = getHistorySearchCore();
     showStatus(formatApiError(err), "error");
   } finally {
+    if (exploreAbortController === exploreController) {
+      exploreAbortController = null;
+    }
     if (currentGen === detailsLoadGeneration) {
       setExploreButtonIdle();
     }
@@ -832,8 +862,7 @@ function applyExploreResponse(
 }
 
 function restoreSearch(core: SearchCore, filters: FiltersState) {
-  detailsLoadGeneration++;
-  const currentGen = detailsLoadGeneration;
+  const currentGen = beginRequestGeneration();
   setExploreButtonIdle();
 
   const cached = getCachedSearchResult(searchCoreKey(core));
@@ -845,14 +874,14 @@ function restoreSearch(core: SearchCore, filters: FiltersState) {
   applyExploreResponse(core, cached, filters);
 
   if (allReleases.some((rel) => !rel.detailsLoaded)) {
-    loadProgressiveDetails(currentGen);
+    loadProgressiveDetails(currentGen, core.mock);
   } else {
     tagProgressBadge.classList.add("hidden");
   }
 }
 
 function resetToEmptyState() {
-  detailsLoadGeneration++;
+  beginRequestGeneration();
   cancelTableSearchDebounce();
   cancelScheduledFiltersRender();
   currentSearchCore = null;
@@ -913,7 +942,7 @@ function renderSeedBanner(data: ExploreResponse) {
 }
 
 // --- Progressive Background Loader for Tags & Full Album Tracklists ---
-async function loadProgressiveDetails(gen: number) {
+async function loadProgressiveDetails(gen: number, mockMode: boolean) {
   const pending = allReleases.filter((r) => !r.detailsLoaded);
   if (pending.length === 0) {
     tagProgressBadge.classList.remove("is-loading");
@@ -922,6 +951,9 @@ async function loadProgressiveDetails(gen: number) {
     return;
   }
 
+  const controller = new AbortController();
+  detailsAbortController = controller;
+
   const batchSize = 20;
   let loadedCount = allReleases.length - pending.length;
   let stoppedEarly = false;
@@ -929,65 +961,75 @@ async function loadProgressiveDetails(gen: number) {
   tagProgressBadge.classList.add("is-loading");
   tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})…`;
 
-  for (let i = 0; i < pending.length; i += batchSize) {
-    if (gen !== detailsLoadGeneration) return; // Cancelled by a newer search
+  try {
+    for (let i = 0; i < pending.length; i += batchSize) {
+      if (gen !== detailsLoadGeneration || controller.signal.aborted) return; // Cancelled by a newer search
 
-    const slice = pending.slice(i, i + batchSize);
-    try {
-      const data = await apiFetch<DetailsResponse>("/api/details", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          items: slice.map((r) => ({ key: r.key, itemUrl: r.itemUrl })),
-          mock: isMockMode,
-        }),
-        onRetry: (event) => {
-          if (gen === detailsLoadGeneration) {
-            tagProgressBadge.textContent = `Retrying tags (${loadedCount}/${allReleases.length})…`;
-            showStatus(describeRetry(event), "warning");
-          }
-        },
-      });
+      const slice = pending.slice(i, i + batchSize);
+      try {
+        const data = await apiFetch<DetailsResponse>("/api/details", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: slice.map((r) => ({ key: r.key, itemUrl: r.itemUrl })),
+            mock: mockMode,
+          }),
+          signal: controller.signal,
+          timeoutMs: DETAILS_TIMEOUT_MS,
+          onRetry: (event) => {
+            if (gen === detailsLoadGeneration && !controller.signal.aborted) {
+              tagProgressBadge.textContent = `Retrying tags (${loadedCount}/${allReleases.length})…`;
+              showStatus(describeRetry(event), "warning");
+            }
+          },
+        });
 
-      if (gen !== detailsLoadGeneration) return;
+        if (gen !== detailsLoadGeneration || controller.signal.aborted) return;
 
-      for (const rel of slice) {
-        const d = data.details?.[rel.key];
-        if (d) {
-          rel.tags = d.tags || [];
-          if (Array.isArray(d.tracks) && d.tracks.length > 0) {
-            rel.tracks = d.tracks;
+        for (const rel of slice) {
+          const d = data.details?.[rel.key];
+          if (d) {
+            rel.tags = d.tags || [];
+            if (Array.isArray(d.tracks) && d.tracks.length > 0) {
+              rel.tracks = d.tracks;
+            }
+            if (d.numStreamableTracks) {
+              rel.numStreamableTracks = d.numStreamableTracks;
+            }
           }
-          if (d.numStreamableTracks) {
-            rel.numStreamableTracks = d.numStreamableTracks;
-          }
+          rel.detailsLoaded = true;
+          loadedCount++;
         }
-        rel.detailsLoaded = true;
-        loadedCount++;
-      }
 
-      tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})…`;
-      // Render intermediate batches so tags appear progressively, coalescing
-      // bursts into one frame. The final batch is rendered once after the loop.
-      if (i + batchSize < pending.length) {
-        scheduleFiltersRender({ rebuildTagCloud: true });
+        tagProgressBadge.textContent = `Loading tags (${loadedCount}/${allReleases.length})…`;
+        // Render intermediate batches so tags appear progressively, coalescing
+        // bursts into one frame. The final batch is rendered once after the loop.
+        if (i + batchSize < pending.length) {
+          scheduleFiltersRender({ rebuildTagCloud: true });
+        }
+      } catch (error) {
+        if (gen !== detailsLoadGeneration || controller.signal.aborted || isAbortError(error)) {
+          return;
+        }
+        stoppedEarly = true;
+        showStatus(
+          `${formatApiError(error)} Release details already loaded are still available.`,
+          "error"
+        );
+        break;
       }
-    } catch (error) {
-      if (gen !== detailsLoadGeneration) return;
-      stoppedEarly = true;
-      showStatus(
-        `${formatApiError(error)} Release details already loaded are still available.`,
-        "error"
-      );
-      break;
     }
-  }
 
-  if (gen === detailsLoadGeneration) {
-    tagProgressBadge.classList.remove("is-loading");
-    tagProgressBadge.classList.add("hidden");
-    if (!stoppedEarly) hideStatus();
-    applyFiltersAndRender({ rebuildTagCloud: true });
+    if (gen === detailsLoadGeneration) {
+      tagProgressBadge.classList.remove("is-loading");
+      tagProgressBadge.classList.add("hidden");
+      if (!stoppedEarly) hideStatus();
+      applyFiltersAndRender({ rebuildTagCloud: true });
+    }
+  } finally {
+    if (detailsAbortController === controller) {
+      detailsAbortController = null;
+    }
   }
 }
 
