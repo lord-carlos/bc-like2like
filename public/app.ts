@@ -1,5 +1,6 @@
 import { apiFetch, formatApiError, isAbortError, type ApiRetryEvent } from "./apiClient";
 import { loadAppConfig, resolveMockState } from "./appConfig";
+import { INITIAL_PLAYER_STATUS, reducePlayerStatus, type PlayerStatusEvent } from "./playerStatus";
 import type {
   DetailsResponse,
   DiscoveredRelease,
@@ -2155,6 +2156,22 @@ function setupMediaSessionControls() {
   });
 }
 
+// --- Transport status: loading / buffering feedback ---
+let playerStatus = INITIAL_PLAYER_STATUS;
+
+function setPlayerStatus(event: PlayerStatusEvent) {
+  playerStatus = reducePlayerStatus(playerStatus, event);
+
+  playerPlayBtn.classList.toggle("is-buffering", playerStatus.busy);
+  if (playerStatus.busy) {
+    playerPlayBtn.setAttribute("aria-busy", "true");
+    playerPlayBtn.title = "Buffering…";
+  } else {
+    playerPlayBtn.removeAttribute("aria-busy");
+    playerPlayBtn.title = "Play / Pause (K / Space)";
+  }
+}
+
 // --- Native HTML5 Audio Player & Controls ---
 function playReleaseByKey(key: string, forceReload = false) {
   const rel = allReleases.find((r) => r.key === key);
@@ -2189,6 +2206,7 @@ function playReleaseByKey(key: string, forceReload = false) {
 
   audioEl.src = streamUrl;
   audioEl.currentTime = 0;
+  setPlayerStatus("load-start");
   audioEl.play().catch((err) => {
     console.warn("Playback failed:", err);
   });
@@ -2298,7 +2316,24 @@ audioEl.addEventListener("play", () => {
 audioEl.addEventListener("pause", () => {
   playerPlayBtn.textContent = "▶";
   setMediaSessionPlaybackState("paused");
+  setPlayerStatus("pause");
   updateCurrentPlaybackRow();
+});
+
+audioEl.addEventListener("playing", () => {
+  setPlayerStatus("playing");
+});
+
+audioEl.addEventListener("waiting", () => {
+  setPlayerStatus("waiting");
+});
+
+audioEl.addEventListener("canplay", () => {
+  setPlayerStatus("canplay");
+});
+
+audioEl.addEventListener("error", () => {
+  setPlayerStatus("error");
 });
 
 audioEl.addEventListener("timeupdate", () => {
@@ -2313,6 +2348,7 @@ audioEl.addEventListener("timeupdate", () => {
 });
 
 audioEl.addEventListener("ended", () => {
+  setPlayerStatus("ended");
   // Same behaviour as the Next shortcut: continue within the album, then move to the next row
   playNextTrackInTable();
 });
