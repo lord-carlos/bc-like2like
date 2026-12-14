@@ -457,14 +457,17 @@ function formatDuration(seconds: number): string {
   return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
 }
 
+const HTML_ESCAPE_MAP: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+  "`": "&#96;",
+};
+
 function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;")
-    .replace(/`/g, "&#96;");
+  return str.replace(/[&<>"'`]/g, (ch) => HTML_ESCAPE_MAP[ch]);
 }
 
 /** Avoid replacing a text node when the rendered value is unchanged. */
@@ -834,7 +837,7 @@ function renderSearchDropdown(items: SearchResultItem[]) {
     .map(
       (item, idx) => `
       <div class="search-result-item" data-idx="${idx}">
-        <img src="${escapeHtml(safeImageUrl(item.artUrl))}" alt="" />
+        <img src="${escapeHtml(safeImageUrl(item.artUrl))}" alt="" loading="lazy" decoding="async" />
         <div class="search-result-meta">
           <div class="search-result-title">${escapeHtml(item.title)}</div>
           <div class="search-result-sub">${escapeHtml(item.artist)} • ${escapeHtml(item.info)}</div>
@@ -1561,7 +1564,7 @@ function releaseRowHtml(rel: DiscoveredRelease): string {
         </button>
       </td>
       <td class="col-art">
-        <img class="row-art" src="${escapeHtml(safeImageUrl(rel.thumbUrl || rel.artUrl))}" alt="" loading="lazy" />
+        <img class="row-art" src="${escapeHtml(safeImageUrl(rel.thumbUrl || rel.artUrl))}" alt="" loading="lazy" decoding="async" />
       </td>
       <td class="col-title">
         <div class="release-title-line">
@@ -2219,7 +2222,7 @@ function renderCrateList() {
     .map(
       (item) => `
       <div class="crate-item">
-        <img src="${escapeHtml(safeImageUrl(item.artUrl))}" alt="" />
+        <img src="${escapeHtml(safeImageUrl(item.artUrl))}" alt="" loading="lazy" decoding="async" />
         <div class="crate-item-info">
           <div class="crate-item-title">${escapeHtml(item.title)}</div>
           <div class="crate-item-artist">${escapeHtml(item.artist)}</div>
