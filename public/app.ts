@@ -467,6 +467,11 @@ function escapeHtml(str: string): string {
     .replace(/`/g, "&#96;");
 }
 
+/** Avoid replacing a text node when the rendered value is unchanged. */
+function setTextIfChanged(el: HTMLElement, value: string) {
+  if (el.textContent !== value) el.textContent = value;
+}
+
 /** Only allow http(s) links; everything else (javascript:, data:, ...) becomes "#". */
 function safeLinkUrl(raw: string | null | undefined): string {
   if (!raw) return "#";
@@ -1318,7 +1323,7 @@ function applyUserFilterChange(options: { rebuildTagCloud?: boolean } = {}) {
 }
 
 function updateVisibleCountBadge() {
-  visibleCountBadge.textContent = `${filteredReleases.length} of ${allReleases.length} releases`;
+  setTextIfChanged(visibleCountBadge, `${filteredReleases.length} of ${allReleases.length} releases`);
 }
 
 function applyFiltersAndRender(options: RenderOptions = {}) {
@@ -1417,6 +1422,8 @@ function activeFilterChipHtml(kind: string, value: string, label: string): strin
   </button>`;
 }
 
+let renderedActiveFilterChips = "";
+
 function renderActiveFilterChips() {
   const chips: string[] = [];
 
@@ -1437,7 +1444,10 @@ function renderActiveFilterChips() {
     chips.push(activeFilterChipHtml("search", "", `"${escapeHtml(query)}"`));
   }
 
-  activeFiltersSummary.innerHTML = chips.join("");
+  const html = chips.join("");
+  if (html === renderedActiveFilterChips) return;
+  renderedActiveFilterChips = html;
+  activeFiltersSummary.innerHTML = html;
 }
 
 function renderTagCloud() {
@@ -1953,10 +1963,11 @@ function updateRowExpandedState(rel: DiscoveredRelease) {
   }
 }
 
-function updateCurrentPlaybackRow() {
+function updateCurrentPlaybackPlayButton() {
   if (!playingReleaseKey) return;
-  const rel = releaseFor(playingReleaseKey);
-  if (rel) updateRowPlaybackState(rel);
+  const row = releaseRowElement(playingReleaseKey);
+  const playBtn = row?.querySelector<HTMLButtonElement>(".row-play-btn");
+  if (playBtn) setTextIfChanged(playBtn, audioEl.paused ? "▶" : "⏸");
 }
 
 // --- Table Event Delegation ---
@@ -2177,17 +2188,17 @@ function toggleMarkReleaseByKey(key: string) {
 
 function updateCrateUI() {
   const count = markedCrate.size;
-  crateCountSpan.textContent = String(count);
-  crateModalCountSpan.textContent = String(count);
+  setTextIfChanged(crateCountSpan, String(count));
+  setTextIfChanged(crateModalCountSpan, String(count));
 
   if (playingReleaseKey) {
     const isCurrentMarked = markedCrate.has(playingReleaseKey);
     playerMarkBtn.classList.remove("disabled");
-    playerMarkBtn.textContent = isCurrentMarked ? "★ Marked" : "☆ Mark";
+    setTextIfChanged(playerMarkBtn, isCurrentMarked ? "★ Marked" : "☆ Mark");
     playerMarkBtn.classList.toggle("btn-marked-active", isCurrentMarked);
   } else {
     playerMarkBtn.classList.add("disabled");
-    playerMarkBtn.textContent = "☆ Mark";
+    setTextIfChanged(playerMarkBtn, "☆ Mark");
     playerMarkBtn.classList.remove("btn-marked-active");
   }
 
@@ -2321,7 +2332,12 @@ function setupMediaSessionControls() {
 let playerStatus = INITIAL_PLAYER_STATUS;
 
 function setPlayerStatus(event: PlayerStatusEvent) {
+  const wasBusy = playerStatus.busy;
   playerStatus = reducePlayerStatus(playerStatus, event);
+
+  // Media events often repeat (playing, canplay). Only the busy transition
+  // needs to touch the transport control.
+  if (playerStatus.busy === wasBusy) return;
 
   playerPlayBtn.classList.toggle("is-buffering", playerStatus.busy);
   if (playerStatus.busy) {
@@ -2416,11 +2432,11 @@ function playReleaseByKey(key: string, forceReload = false) {
 
   // Update sticky player bar UI
   playerArt.src = safeImageUrl(rel.artUrl || rel.thumbUrl);
-  playerTrackTitle.textContent = track.title;
-  playerArtistRelease.textContent = `${rel.artist} — ${rel.title}`;
-  playerTotalTime.textContent = formatDuration(track.duration);
-  playerCurrentTime.textContent = "0:00";
-  playerSeekSlider.value = "0";
+  setTextIfChanged(playerTrackTitle, track.title);
+  setTextIfChanged(playerArtistRelease, `${rel.artist} — ${rel.title}`);
+  setTextIfChanged(playerTotalTime, formatDuration(track.duration));
+  setTextIfChanged(playerCurrentTime, "0:00");
+  if (playerSeekSlider.value !== "0") playerSeekSlider.value = "0";
 
   playerBcLink.href = safeLinkUrl(rel.itemUrl);
   playerBcLink.classList.remove("disabled");
@@ -2498,18 +2514,18 @@ function scrollPlayingRowIntoView() {
 
 // Audio Element Events
 audioEl.addEventListener("play", () => {
-  playerPlayBtn.textContent = "⏸";
+  setTextIfChanged(playerPlayBtn, "⏸");
   setMediaSessionPlaybackState("playing");
   void screenWakeLock?.setPlaying(true);
-  updateCurrentPlaybackRow();
+  updateCurrentPlaybackPlayButton();
 });
 
 audioEl.addEventListener("pause", () => {
-  playerPlayBtn.textContent = "▶";
+  setTextIfChanged(playerPlayBtn, "▶");
   setMediaSessionPlaybackState("paused");
   setPlayerStatus("pause");
   void screenWakeLock?.setPlaying(false);
-  updateCurrentPlaybackRow();
+  updateCurrentPlaybackPlayButton();
 });
 
 audioEl.addEventListener("playing", () => {
@@ -2529,13 +2545,23 @@ audioEl.addEventListener("error", () => {
   void screenWakeLock?.setPlaying(false);
 });
 
+function updatePlayerTotalTime() {
+  const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : 0;
+  if (dur > 0) setTextIfChanged(playerTotalTime, formatDuration(dur));
+}
+
+audioEl.addEventListener("loadedmetadata", updatePlayerTotalTime);
+audioEl.addEventListener("durationchange", updatePlayerTotalTime);
+
 audioEl.addEventListener("timeupdate", () => {
   const cur = audioEl.currentTime || 0;
   const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : 0;
-  playerCurrentTime.textContent = formatDuration(cur);
+  setTextIfChanged(playerCurrentTime, formatDuration(cur));
   if (dur > 0) {
-    playerTotalTime.textContent = formatDuration(dur);
-    playerSeekSlider.value = String((cur / dur) * 100);
+    const nextSliderValue = String((cur / dur) * 100);
+    if (playerSeekSlider.value !== nextSliderValue) {
+      playerSeekSlider.value = nextSliderValue;
+    }
   }
   updateMediaSessionPosition();
 
@@ -2733,9 +2759,10 @@ crateClearBtn.addEventListener("click", () => {
   markedCrate.clear();
   saveCrateToStorage();
   updateCrateUI();
-  for (const rel of allReleases) {
-    updateRowMarkedState(rel.key);
-  }
+  resultsTbody.querySelectorAll<HTMLButtonElement>(".row-mark-btn").forEach((btn) => {
+    btn.classList.remove("marked");
+    btn.textContent = "☆";
+  });
 });
 
 shortcutsHelpBtn.addEventListener("click", () => {
