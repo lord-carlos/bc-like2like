@@ -1133,7 +1133,6 @@ body {
   right: 0;
   height: var(--player-height);
   background: var(--bg-player);
-  backdrop-filter: blur(12px);
   border-top: 1px solid var(--border-color);
   display: grid;
   grid-template-columns: minmax(200px, 1fr) minmax(320px, 1.5fr) auto;
