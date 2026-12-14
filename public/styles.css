@@ -827,6 +827,17 @@ body {
   vertical-align: middle;
 }
 
+/* Rows stay mounted so filtering only toggles visibility. */
+.results-table .is-filtered-out {
+  display: none !important;
+}
+
+.results-table .no-results-row td {
+  text-align: center;
+  padding: 32px;
+  color: var(--text-secondary);
+}
+
 .release-row {
   transition: background 0.1s;
   cursor: pointer;

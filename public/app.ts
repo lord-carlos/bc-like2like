@@ -48,6 +48,29 @@ let filteredReleases: DiscoveredRelease[] = [];
 let currentSeed: SeedInfo | null = null;
 let isMockMode = false;
 
+// The results table is a fixed set of rows per search (at most 200). Keep the
+// built rows around so filtering only toggles visibility and sorting reorders
+// existing nodes instead of reparsing the whole table.
+const releaseIndex = new Map<string, DiscoveredRelease>();
+const releaseRowElements = new Map<string, HTMLTableRowElement>();
+const releaseDrawerElements = new Map<string, HTMLTableRowElement>();
+let renderedRowOrderKey = "";
+let noResultsRowElement: HTMLTableRowElement | null = null;
+
+function indexReleases(releases: readonly DiscoveredRelease[]) {
+  releaseIndex.clear();
+  for (const rel of releases) releaseIndex.set(rel.key, rel);
+}
+
+function releaseFor(key: string): DiscoveredRelease | undefined {
+  return releaseIndex.get(key);
+}
+
+/** A cheap stable signature of the table's DOM order. */
+function rowOrderKey(releases: readonly DiscoveredRelease[]): string {
+  return releases.map((rel) => rel.key).join("\n");
+}
+
 // Active playback state
 let playingReleaseKey: string | null = null;
 let playingTrackId: number | null = null;
@@ -941,6 +964,8 @@ function applyExploreResponse(
   visibleSearchCore = currentSearchCore;
   currentSeed = data.seed;
   allReleases = data.releases || [];
+  indexReleases(allReleases);
+  clearTableRows();
 
   // Own details loading before the first paint. Fresh and cached responses both
   // render here before loadProgressiveDetails() runs, so unloaded rows and the
@@ -1013,6 +1038,8 @@ function resetToEmptyState() {
   currentSeed = null;
   allReleases = [];
   filteredReleases = [];
+  indexReleases(allReleases);
+  clearTableRows();
   activeTrackIndexByRelease.clear();
   expandedAlbumKeys.clear();
 
@@ -1024,7 +1051,6 @@ function resetToEmptyState() {
   seedBanner.innerHTML = "";
   filterSection.classList.add("hidden");
   resultsTable.classList.add("hidden");
-  resultsTbody.innerHTML = "";
   tagProgressBadge.classList.remove("is-loading");
   tagProgressBadge.classList.add("hidden");
   searchDropdown.classList.add("hidden");
@@ -1296,7 +1322,15 @@ function applyFiltersAndRender(options: RenderOptions = {}) {
 
   const q = searchQueryText.toLowerCase().trim();
 
-  filteredReleases = allReleases.filter((rel) => {
+  // Sort all releases (not only the matches) so hidden rows keep the same
+  // global order and can be shown again without re-sorting.
+  const orderedReleases = sortReleasesForTable(
+    allReleases,
+    tableSort,
+    (rel) => getActiveTrackForRelease(rel)?.duration || 0
+  );
+
+  filteredReleases = orderedReleases.filter((rel) => {
     // 1. Min shared buyers filter
     if (rel.sharedSupportersCount < minSharedBuyers) return false;
 
@@ -1339,14 +1373,6 @@ function applyFiltersAndRender(options: RenderOptions = {}) {
     return true;
   });
 
-  // Sort only when the user picked a column; otherwise keep the server order
-  // (important for `newest` and `random` discovery).
-  filteredReleases = sortReleasesForTable(
-    filteredReleases,
-    tableSort,
-    (rel) => getActiveTrackForRelease(rel)?.duration || 0
-  );
-
   updateVisibleCountBadge();
 
   const hasActiveFilter =
@@ -1367,7 +1393,9 @@ function applyFiltersAndRender(options: RenderOptions = {}) {
     if (rebuildTagCloud) {
       renderTagCloud();
     }
-    renderTableRows();
+
+    ensureTableRows(orderedReleases);
+    syncTableRows(orderedReleases);
   });
 
   // Keep the current history entry's filter snapshot up to date without adding
@@ -1594,38 +1622,131 @@ function albumDrawerRowHtml(rel: DiscoveredRelease): string {
   `;
 }
 
-function renderTableRows() {
-  if (filteredReleases.length === 0) {
-    resultsTbody.innerHTML = `
-      <tr>
-        <td colspan="10" style="text-align: center; padding: 32px; color: var(--text-secondary);">
-          No releases match your current filters. Click <strong>Reset Filters</strong> to clear.
-        </td>
-      </tr>
+function noResultsRow(): HTMLTableRowElement {
+  if (!noResultsRowElement) {
+    const row = document.createElement("tr");
+    row.className = "no-results-row is-filtered-out";
+    row.innerHTML = `
+      <td colspan="10">No releases match your current filters. Click <strong>Reset Filters</strong> to clear.</td>
     `;
-    return;
+    noResultsRowElement = row;
   }
+  return noResultsRowElement;
+}
 
-  resultsTbody.innerHTML = filteredReleases
+/** Drop every row and cached node reference (new search or empty state). */
+function clearTableRows() {
+  resultsTbody.replaceChildren();
+  releaseRowElements.clear();
+  releaseDrawerElements.clear();
+  renderedRowOrderKey = "";
+  noResultsRowElement = null;
+}
+
+/** Build the full result set once, including drawers for expanded albums. */
+function renderAllTableRows(orderedReleases: readonly DiscoveredRelease[]) {
+  releaseRowElements.clear();
+  releaseDrawerElements.clear();
+
+  resultsTbody.innerHTML = orderedReleases
     .map(
       (rel) =>
         releaseRowHtml(rel) +
         (expandedAlbumKeys.has(rel.key) ? albumDrawerRowHtml(rel) : "")
     )
     .join("");
+
+  resultsTbody.querySelectorAll<HTMLTableRowElement>(".release-row").forEach((row) => {
+    const key = row.dataset.key;
+    if (key) releaseRowElements.set(key, row);
+  });
+  resultsTbody
+    .querySelectorAll<HTMLTableRowElement>(".album-tracks-drawer-row")
+    .forEach((drawer) => {
+      const key = drawer.dataset.drawerKey;
+      if (key) releaseDrawerElements.set(key, drawer);
+    });
+
+  renderedRowOrderKey = rowOrderKey(orderedReleases);
+}
+
+/** Move already-built rows into the current sort order. */
+function reorderTableRows(orderedReleases: readonly DiscoveredRelease[]) {
+  const fragment = document.createDocumentFragment();
+  for (const rel of orderedReleases) {
+    const row = releaseRowElements.get(rel.key);
+    if (!row) continue;
+    fragment.appendChild(row);
+    const drawer = releaseDrawerElements.get(rel.key);
+    if (drawer) fragment.appendChild(drawer);
+  }
+  resultsTbody.replaceChildren(fragment);
+  renderedRowOrderKey = rowOrderKey(orderedReleases);
+}
+
+function ensureTableRows(orderedReleases: readonly DiscoveredRelease[]) {
+  if (releaseRowElements.size !== allReleases.length) {
+    renderAllTableRows(orderedReleases);
+    return;
+  }
+  for (const rel of allReleases) {
+    if (!releaseRowElements.has(rel.key)) {
+      renderAllTableRows(orderedReleases);
+      return;
+    }
+  }
+}
+
+/** Toggle row visibility and apply any order change without reparsing HTML. */
+function syncTableRows(orderedReleases: readonly DiscoveredRelease[]) {
+  if (rowOrderKey(orderedReleases) !== renderedRowOrderKey) {
+    reorderTableRows(orderedReleases);
+  }
+
+  const visibleKeys = new Set(filteredReleases.map((rel) => rel.key));
+  for (const [key, row] of releaseRowElements) {
+    const visible = visibleKeys.has(key);
+    row.classList.toggle("is-filtered-out", !visible);
+
+    const drawer = releaseDrawerElements.get(key);
+    if (drawer) {
+      drawer.classList.toggle(
+        "is-filtered-out",
+        !visible || !expandedAlbumKeys.has(key)
+      );
+    }
+  }
+
+  if (filteredReleases.length === 0) {
+    const row = noResultsRow();
+    row.classList.remove("is-filtered-out");
+    if (row.parentNode !== resultsTbody) resultsTbody.appendChild(row);
+  } else if (noResultsRowElement) {
+    noResultsRowElement.classList.add("is-filtered-out");
+  }
 }
 
 // --- Targeted row updates for playback, marking, and drawers ---
 function releaseRowElement(key: string): HTMLTableRowElement | null {
-  return resultsTbody.querySelector<HTMLTableRowElement>(
+  const cached = releaseRowElements.get(key);
+  if (cached?.isConnected) return cached;
+
+  const found = resultsTbody.querySelector<HTMLTableRowElement>(
     `.release-row[data-key="${CSS.escape(key)}"]`
   );
+  if (found) releaseRowElements.set(key, found);
+  return found;
 }
 
 function drawerRowElement(key: string): HTMLTableRowElement | null {
-  return resultsTbody.querySelector<HTMLTableRowElement>(
+  const cached = releaseDrawerElements.get(key);
+  if (cached?.isConnected) return cached;
+
+  const found = resultsTbody.querySelector<HTMLTableRowElement>(
     `.album-tracks-drawer-row[data-drawer-key="${CSS.escape(key)}"]`
   );
+  if (found) releaseDrawerElements.set(key, found);
+  return found;
 }
 
 /**
@@ -1667,7 +1788,11 @@ function withPreservedFocus(update: () => void) {
   update();
 
   if (selector && document.activeElement !== active) {
-    document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+    const next = document.querySelector<HTMLElement>(selector);
+    // Never move focus into a row that the update just filtered out.
+    if (next && !next.closest(".is-filtered-out")) {
+      next.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -1688,7 +1813,11 @@ function updateRowDetailsInPlace(rel: DiscoveredRelease) {
   // Remove any open tracklist drawer now that the album is single-track.
   if (!multipleTracks) {
     row.classList.remove("expanded");
-    drawerRowElement(rel.key)?.remove();
+    const drawer = drawerRowElement(rel.key);
+    if (drawer) {
+      drawer.remove();
+      releaseDrawerElements.delete(rel.key);
+    }
   }
 
   const tagsEl = row.querySelector<HTMLElement>(".col-tags .row-tags");
@@ -1803,15 +1932,27 @@ function updateRowExpandedState(rel: DiscoveredRelease) {
   if (isExpanded) {
     if (!existingDrawer) {
       row.insertAdjacentHTML("afterend", albumDrawerRowHtml(rel));
+      const inserted = row.nextElementSibling;
+      if (
+        inserted instanceof HTMLTableRowElement &&
+        inserted.classList.contains("album-tracks-drawer-row")
+      ) {
+        releaseDrawerElements.set(rel.key, inserted);
+        inserted.classList.toggle(
+          "is-filtered-out",
+          row.classList.contains("is-filtered-out")
+        );
+      }
     }
   } else if (existingDrawer) {
     existingDrawer.remove();
+    releaseDrawerElements.delete(rel.key);
   }
 }
 
 function updateCurrentPlaybackRow() {
   if (!playingReleaseKey) return;
-  const rel = allReleases.find((r) => r.key === playingReleaseKey);
+  const rel = releaseFor(playingReleaseKey);
   if (rel) updateRowPlaybackState(rel);
 }
 
@@ -1846,7 +1987,7 @@ resultsTbody.addEventListener("click", (e) => {
     e.stopPropagation();
     const key = expandBtn.dataset.expandKey;
     if (key) {
-      const rel = allReleases.find((r) => r.key === key);
+      const rel = releaseFor(key);
       if (rel) {
         if (expandedAlbumKeys.has(key)) expandedAlbumKeys.delete(key);
         else expandedAlbumKeys.add(key);
@@ -2015,7 +2156,7 @@ function toggleMarkReleaseByKey(key: string) {
   if (markedCrate.has(key)) {
     markedCrate.delete(key);
   } else {
-    const rel = allReleases.find((r) => r.key === key);
+    const rel = releaseFor(key);
     if (rel) {
       markedCrate.set(key, {
         key: rel.key,
@@ -2196,9 +2337,7 @@ function setPlayerStatus(event: PlayerStatusEvent) {
 let prefetchTarget: string | null = null;
 
 function prefetchNextTrack() {
-  const currentRel = playingReleaseKey
-    ? allReleases.find((r) => r.key === playingReleaseKey) ?? null
-    : null;
+  const currentRel = playingReleaseKey ? releaseFor(playingReleaseKey) ?? null : null;
   const next = findNextTrack(filteredReleases, currentRel, activeTrackIndexByRelease);
   const streamUrl = next ? safeMediaUrl(next.track.streamUrl) : "";
   const target = next && streamUrl ? `${next.releaseKey}:${next.track.id}` : "";
@@ -2229,7 +2368,7 @@ function clearPrefetch() {
 
 // --- Native HTML5 Audio Player & Controls ---
 function playReleaseByKey(key: string, forceReload = false) {
-  const rel = allReleases.find((r) => r.key === key);
+  const rel = releaseFor(key);
   if (!rel) return;
 
   const track = getActiveTrackForRelease(rel);
@@ -2287,7 +2426,7 @@ function playReleaseByKey(key: string, forceReload = false) {
   updateCrateUI();
 
   if (previousReleaseKey && previousReleaseKey !== rel.key) {
-    const previousRel = allReleases.find((r) => r.key === previousReleaseKey);
+    const previousRel = releaseFor(previousReleaseKey);
     if (previousRel) updateRowPlaybackState(previousRel);
   }
   updateRowPlaybackState(rel);
@@ -2312,9 +2451,7 @@ function togglePlayPause() {
 function playNextTrackInTable() {
   if (filteredReleases.length === 0) return;
 
-  const currentRel = playingReleaseKey
-    ? allReleases.find((r) => r.key === playingReleaseKey) ?? null
-    : null;
+  const currentRel = playingReleaseKey ? releaseFor(playingReleaseKey) ?? null : null;
   const next = findNextTrack(filteredReleases, currentRel, activeTrackIndexByRelease);
   if (!next) return;
 
@@ -2337,9 +2474,13 @@ function playPrevTrackInTable() {
 
 function skipSeconds(deltaSeconds: number) {
   if (!playingReleaseKey || !audioEl.src) return;
+  const currentRel = releaseFor(playingReleaseKey);
+  const fallbackDuration = currentRel
+    ? getActiveTrackForRelease(currentRel)?.duration || 0
+    : 0;
   const duration = Number.isFinite(audioEl.duration) && audioEl.duration > 0
     ? audioEl.duration
-    : getActiveTrackForRelease(allReleases.find((r) => r.key === playingReleaseKey)!)?.duration || 0;
+    : fallbackDuration;
 
   const nextTime = Math.max(0, Math.min(duration || 9999, audioEl.currentTime + deltaSeconds));
   audioEl.currentTime = nextTime;
@@ -2347,8 +2488,8 @@ function skipSeconds(deltaSeconds: number) {
 
 function scrollPlayingRowIntoView() {
   if (!playingReleaseKey) return;
-  const row = resultsTbody.querySelector(`.release-row[data-key="${CSS.escape(playingReleaseKey)}"]`);
-  if (row) {
+  const row = releaseRowElement(playingReleaseKey);
+  if (row && !row.classList.contains("is-filtered-out")) {
     row.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 }
@@ -2521,7 +2662,7 @@ document.addEventListener("keydown", (e) => {
     playerMuteBtn.textContent = audioEl.muted ? "🔇" : "🔊";
   } else if (e.key === "o" || e.key === "O") {
     if (playingReleaseKey) {
-      const rel = allReleases.find((r) => r.key === playingReleaseKey);
+      const rel = releaseFor(playingReleaseKey);
       const openUrl = rel ? safeLinkUrl(rel.itemUrl) : "#";
       if (openUrl !== "#") {
         window.open(openUrl, "_blank", "noopener,noreferrer");
