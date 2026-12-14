@@ -1,6 +1,7 @@
 import { apiFetch, formatApiError, isAbortError, type ApiRetryEvent } from "./apiClient";
 import { loadAppConfig, resolveMockState } from "./appConfig";
 import { INITIAL_PLAYER_STATUS, reducePlayerStatus, type PlayerStatusEvent } from "./playerStatus";
+import { ScreenWakeLock } from "./wakeLock";
 import type {
   DetailsResponse,
   DiscoveredRelease,
@@ -248,6 +249,21 @@ const playerMuteBtn = document.getElementById("player-mute-btn") as HTMLButtonEl
 const playerVolumeSlider = document.getElementById("player-volume-slider") as HTMLInputElement;
 const playerMarkBtn = document.getElementById("player-mark-btn") as HTMLButtonElement;
 const playerBcLink = document.getElementById("player-bc-link") as HTMLAnchorElement;
+
+// Keep the display awake while audio is playing. The Wake Lock API is optional
+// (secure contexts only), so the player works unchanged without it.
+const screenWakeLock =
+  typeof navigator !== "undefined" && "wakeLock" in navigator
+    ? new ScreenWakeLock({
+        request: () => navigator.wakeLock.request("screen"),
+        isVisible: () => document.visibilityState === "visible",
+        onError: (error) => console.warn("Screen wake lock unavailable:", error),
+      })
+    : null;
+
+document.addEventListener("visibilitychange", () => {
+  void screenWakeLock?.handleVisibilityChange();
+});
 
 // --- Search History Helpers (browser Back / Forward) ---
 function readSearchCoreFromForm(): SearchCore {
@@ -2310,6 +2326,7 @@ function scrollPlayingRowIntoView() {
 audioEl.addEventListener("play", () => {
   playerPlayBtn.textContent = "⏸";
   setMediaSessionPlaybackState("playing");
+  void screenWakeLock?.setPlaying(true);
   updateCurrentPlaybackRow();
 });
 
@@ -2317,6 +2334,7 @@ audioEl.addEventListener("pause", () => {
   playerPlayBtn.textContent = "▶";
   setMediaSessionPlaybackState("paused");
   setPlayerStatus("pause");
+  void screenWakeLock?.setPlaying(false);
   updateCurrentPlaybackRow();
 });
 
@@ -2334,6 +2352,7 @@ audioEl.addEventListener("canplay", () => {
 
 audioEl.addEventListener("error", () => {
   setPlayerStatus("error");
+  void screenWakeLock?.setPlaying(false);
 });
 
 audioEl.addEventListener("timeupdate", () => {
