@@ -669,9 +669,14 @@ themeToggleBtn.addEventListener("click", () => {
 });
 
 // --- Initialization & Mock Mode Detection ---
+const MOCK_DEMO_URL = "https://tobagotracks.bandcamp.com/album/fantasias-for-lock-in";
+
 function startMockDemo() {
   hasStartedSearch = true;
-  const mockCore = normalizeSearchCore({ ...readSearchCoreFromForm(), mock: true });
+  const fromForm = readSearchCoreFromForm();
+  const url = fromForm.url || MOCK_DEMO_URL;
+  if (!fromForm.url) urlInput.value = url;
+  const mockCore = normalizeSearchCore({ ...fromForm, url, mock: true });
   void runExplore({ core: mockCore, recordHistory: false });
 }
 
@@ -747,7 +752,7 @@ toggleFiltersBtn.addEventListener("click", () => {
 loadMockDemoBtn.addEventListener("click", () => {
   isMockMode = true;
   mockCheckbox.checked = true;
-  runExplore();
+  startMockDemo();
 });
 
 retryDetailsBtn.addEventListener("click", () => {
