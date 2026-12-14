@@ -2065,6 +2065,96 @@ function renderCrateList() {
   });
 }
 
+// --- Media Session: lock screen / OS media controls ---
+// Browsers expose the controls, but the app must publish metadata and map the
+// hardware transport buttons to the player for title/artwork and next/prev.
+const mediaSession: MediaSession | null =
+  typeof navigator !== "undefined" && "mediaSession" in navigator
+    ? navigator.mediaSession
+    : null;
+
+/** Builds the artwork list, de-duplicating the same image used for art/thumb. */
+function mediaSessionArtwork(rel: DiscoveredRelease): MediaImage[] {
+  const urls = [rel.artUrl, rel.thumbUrl]
+    .map((raw) => safeImageUrl(raw))
+    .filter((url, index, all) => url !== "" && all.indexOf(url) === index);
+
+  return urls.map((src, index) => {
+    // Inline mock artwork has no meaningful dimensions, so omit `sizes`.
+    if (src.startsWith("data:")) return { src };
+    return index === 0 ? { src, sizes: "700x700" } : { src, sizes: "100x100" };
+  });
+}
+
+function updateMediaSessionMetadata(rel: DiscoveredRelease, track: TrackItem) {
+  if (!mediaSession || typeof MediaMetadata === "undefined") return;
+  try {
+    mediaSession.metadata = new MediaMetadata({
+      title: track.title,
+      artist: track.artist || rel.artist,
+      album: rel.title,
+      artwork: mediaSessionArtwork(rel),
+    });
+  } catch {
+    // Metadata is best-effort; playback must never fail because of it.
+  }
+}
+
+/** Mirrors the player position so the OS scrubber tracks the current track. */
+function updateMediaSessionPosition() {
+  if (!mediaSession || typeof mediaSession.setPositionState !== "function") return;
+  const duration = audioEl.duration;
+  if (!Number.isFinite(duration) || duration <= 0) return;
+  try {
+    mediaSession.setPositionState({
+      duration,
+      playbackRate: audioEl.playbackRate || 1,
+      position: Math.min(Math.max(audioEl.currentTime || 0, 0), duration),
+    });
+  } catch {
+    // Some browsers reject transient states while loading or seeking.
+  }
+}
+
+function setMediaSessionPlaybackState(state: MediaSessionPlaybackState) {
+  if (!mediaSession) return;
+  try {
+    mediaSession.playbackState = state;
+  } catch {
+    // Ignore browsers that expose MediaSession but not playbackState.
+  }
+}
+
+function setupMediaSessionControls() {
+  if (!mediaSession || typeof mediaSession.setActionHandler !== "function") return;
+
+  const setHandler = (
+    action: MediaSessionAction,
+    handler: MediaSessionActionHandler | null
+  ) => {
+    try {
+      mediaSession.setActionHandler(action, handler);
+    } catch {
+      // Unsupported actions (or media keys) are expected on some platforms.
+    }
+  };
+
+  setHandler("play", togglePlayPause);
+  setHandler("pause", togglePlayPause);
+  setHandler("previoustrack", playPrevTrackInTable);
+  setHandler("nexttrack", playNextTrackInTable);
+  setHandler("seekbackward", (details) => skipSeconds(-(details.seekOffset ?? 30)));
+  setHandler("seekforward", (details) => skipSeconds(details.seekOffset ?? 30));
+  setHandler("seekto", (details) => {
+    if (typeof details.seekTime !== "number") return;
+    audioEl.currentTime = Math.max(0, details.seekTime);
+  });
+  setHandler("stop", () => {
+    audioEl.pause();
+    audioEl.currentTime = 0;
+  });
+}
+
 // --- Native HTML5 Audio Player & Controls ---
 function playReleaseByKey(key: string, forceReload = false) {
   const rel = allReleases.find((r) => r.key === key);
@@ -2102,6 +2192,10 @@ function playReleaseByKey(key: string, forceReload = false) {
   audioEl.play().catch((err) => {
     console.warn("Playback failed:", err);
   });
+
+  // Update OS media controls (lock screen, notification, headphones, etc.)
+  updateMediaSessionMetadata(rel, track);
+  updateMediaSessionPosition();
 
   // Update sticky player bar UI
   playerArt.src = safeImageUrl(rel.artUrl || rel.thumbUrl);
@@ -2197,11 +2291,13 @@ function scrollPlayingRowIntoView() {
 // Audio Element Events
 audioEl.addEventListener("play", () => {
   playerPlayBtn.textContent = "⏸";
+  setMediaSessionPlaybackState("playing");
   updateCurrentPlaybackRow();
 });
 
 audioEl.addEventListener("pause", () => {
   playerPlayBtn.textContent = "▶";
+  setMediaSessionPlaybackState("paused");
   updateCurrentPlaybackRow();
 });
 
@@ -2213,12 +2309,16 @@ audioEl.addEventListener("timeupdate", () => {
     playerTotalTime.textContent = formatDuration(dur);
     playerSeekSlider.value = String((cur / dur) * 100);
   }
+  updateMediaSessionPosition();
 });
 
 audioEl.addEventListener("ended", () => {
   // Same behaviour as the Next shortcut: continue within the album, then move to the next row
   playNextTrackInTable();
 });
+
+// Map lock-screen / headphone transport buttons to the player.
+setupMediaSessionControls();
 
 // Player Buttons & Sliders
 playerPlayBtn.addEventListener("click", togglePlayPause);
