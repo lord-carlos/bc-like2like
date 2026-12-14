@@ -2202,11 +2202,9 @@ function updateCrateUI() {
   if (playingReleaseKey) {
     const isCurrentMarked = markedCrate.has(playingReleaseKey);
     playerMarkBtn.classList.remove("disabled");
-    setTextIfChanged(playerMarkBtn, isCurrentMarked ? "★ Marked" : "☆ Mark");
     playerMarkBtn.classList.toggle("btn-marked-active", isCurrentMarked);
   } else {
     playerMarkBtn.classList.add("disabled");
-    setTextIfChanged(playerMarkBtn, "☆ Mark");
     playerMarkBtn.classList.remove("btn-marked-active");
   }
 

@@ -891,6 +891,23 @@ body {
   background: rgba(251, 191, 36, 0.12) !important;
 }
 
+/* Keep the player Mark button the same width in both states by stacking
+   the "Mark" and "Marked" labels in one grid cell; the hidden one reserves space. */
+#player-mark-btn .mark-btn-label {
+  display: inline-grid;
+  place-items: center;
+}
+
+#player-mark-btn .mark-btn-label > span {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+}
+
+#player-mark-btn:not(.btn-marked-active) .mark-btn-on,
+#player-mark-btn.btn-marked-active .mark-btn-off {
+  visibility: hidden;
+}
+
 .modal-card-wide {
   max-width: 680px;
 }
