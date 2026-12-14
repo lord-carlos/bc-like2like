@@ -841,6 +841,8 @@ body {
 .release-row {
   transition: background 0.1s;
   cursor: pointer;
+  /* scrollIntoView must clear the fixed player bar at the bottom. */
+  scroll-margin-block-end: calc(var(--player-height) + 24px);
 }
 
 .release-row:hover {
@@ -1412,6 +1414,12 @@ kbd {
 
   body {
     padding-bottom: calc(var(--player-height) + 16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .release-row {
+    scroll-margin-block-end: calc(
+      var(--player-height) + 16px + env(safe-area-inset-bottom, 0px)
+    );
   }
 
   /* Header */
