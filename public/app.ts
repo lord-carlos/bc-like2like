@@ -1,6 +1,7 @@
 import { apiFetch, formatApiError, isAbortError, type ApiRetryEvent } from "./apiClient";
 import { loadAppConfig, resolveMockState } from "./appConfig";
 import { INITIAL_PLAYER_STATUS, reducePlayerStatus, type PlayerStatusEvent } from "./playerStatus";
+import { findNextTrack, shouldPrefetchNext } from "./playbackQueue";
 import { ScreenWakeLock } from "./wakeLock";
 import type {
   DetailsResponse,
@@ -234,6 +235,7 @@ const resultsTbody = document.getElementById("results-tbody") as HTMLTableSectio
 
 // Audio Player Elements
 const audioEl = document.getElementById("audio-element") as HTMLAudioElement;
+const prefetchEl = document.getElementById("prefetch-element") as HTMLAudioElement;
 const playerArt = document.getElementById("player-art") as HTMLImageElement;
 const playerTrackTitle = document.getElementById("player-track-title") as HTMLDivElement;
 const playerArtistRelease = document.getElementById("player-artist-release") as HTMLDivElement;
@@ -2188,6 +2190,43 @@ function setPlayerStatus(event: PlayerStatusEvent) {
   }
 }
 
+// --- Next-track prefetch (second audio element) ---
+// Warming the next stream in a separate element lets the browser cache/connect
+// before the current track ends, making album playback feel closer to gapless.
+let prefetchTarget: string | null = null;
+
+function prefetchNextTrack() {
+  const currentRel = playingReleaseKey
+    ? allReleases.find((r) => r.key === playingReleaseKey) ?? null
+    : null;
+  const next = findNextTrack(filteredReleases, currentRel, activeTrackIndexByRelease);
+  const streamUrl = next ? safeMediaUrl(next.track.streamUrl) : "";
+  const target = next && streamUrl ? `${next.releaseKey}:${next.track.id}` : "";
+  const currentTarget =
+    playingReleaseKey && playingTrackId !== null
+      ? `${playingReleaseKey}:${playingTrackId}`
+      : "";
+
+  // Nothing queued, or "next" wraps back to the track already in the player.
+  if (!target || target === currentTarget) {
+    clearPrefetch();
+    return;
+  }
+
+  if (prefetchTarget === target && prefetchEl.src === streamUrl) return;
+
+  prefetchTarget = target;
+  prefetchEl.src = streamUrl;
+  prefetchEl.load();
+}
+
+function clearPrefetch() {
+  if (!prefetchTarget && !prefetchEl.getAttribute("src")) return;
+  prefetchTarget = null;
+  prefetchEl.removeAttribute("src");
+  prefetchEl.load();
+}
+
 // --- Native HTML5 Audio Player & Controls ---
 function playReleaseByKey(key: string, forceReload = false) {
   const rel = allReleases.find((r) => r.key === key);
@@ -2204,6 +2243,9 @@ function playReleaseByKey(key: string, forceReload = false) {
   }
 
   const previousReleaseKey = playingReleaseKey;
+
+  // Drop any buffered next-track data before loading the new source.
+  clearPrefetch();
 
   // Stop any previous track immediately and load the new stream
   audioEl.pause();
@@ -2269,26 +2311,15 @@ function togglePlayPause() {
 
 function playNextTrackInTable() {
   if (filteredReleases.length === 0) return;
-  if (!playingReleaseKey) {
-    playReleaseByKey(filteredReleases[0].key, true);
-    return;
-  }
 
-  // If the current release is an album and it has another track, play that first
-  const currentRel = allReleases.find((r) => r.key === playingReleaseKey);
-  if (currentRel && currentRel.tracks.length > 1) {
-    const curTrackIdx = activeTrackIndexByRelease.get(currentRel.key) ?? 0;
-    if (curTrackIdx + 1 < currentRel.tracks.length) {
-      activeTrackIndexByRelease.set(currentRel.key, curTrackIdx + 1);
-      playReleaseByKey(currentRel.key, true);
-      return;
-    }
-  }
+  const currentRel = playingReleaseKey
+    ? allReleases.find((r) => r.key === playingReleaseKey) ?? null
+    : null;
+  const next = findNextTrack(filteredReleases, currentRel, activeTrackIndexByRelease);
+  if (!next) return;
 
-  // Otherwise advance to the next row in the filtered table
-  const currentIdx = filteredReleases.findIndex((r) => r.key === playingReleaseKey);
-  const nextIdx = currentIdx === -1 || currentIdx + 1 >= filteredReleases.length ? 0 : currentIdx + 1;
-  playReleaseByKey(filteredReleases[nextIdx].key, true);
+  activeTrackIndexByRelease.set(next.releaseKey, next.trackIndex);
+  playReleaseByKey(next.releaseKey, true);
 }
 
 function playPrevTrackInTable() {
@@ -2364,6 +2395,11 @@ audioEl.addEventListener("timeupdate", () => {
     playerSeekSlider.value = String((cur / dur) * 100);
   }
   updateMediaSessionPosition();
+
+  // Warm the next stream once the current track is near its end.
+  if (playingReleaseKey && shouldPrefetchNext(cur, dur)) {
+    prefetchNextTrack();
+  }
 });
 
 audioEl.addEventListener("ended", () => {

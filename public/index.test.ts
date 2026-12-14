@@ -48,3 +48,17 @@ describe("index.html startup hints", () => {
     expect(progressBadge).toContain('aria-live="polite"');
   });
 });
+
+describe("index.html audio player", () => {
+  test("ships a separate muted audio element for next-track prefetching", () => {
+    const audioTag = html.match(/<audio\b[^>]*\bid="audio-element"[^>]*>/s)?.[0];
+    const prefetchTag = html.match(/<audio\b[^>]*\bid="prefetch-element"[^>]*>/s)?.[0];
+
+    expect(audioTag).toBeDefined();
+    expect(prefetchTag).toBeDefined();
+    expect(prefetchTag).toContain('preload="auto"');
+    expect(prefetchTag).toContain("muted");
+    expect(prefetchTag).not.toContain("controls");
+    expect(prefetchTag).toContain('aria-hidden="true"');
+  });
+});
