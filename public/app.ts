@@ -757,6 +757,7 @@ retryDetailsBtn.addEventListener("click", () => {
 // --- Search Box Autocomplete (when typing non-URL text) ---
 let searchDebounceTimer: number | null = null;
 let searchAbortController: AbortController | null = null;
+let renderedSearchItems: SearchResultItem[] = [];
 
 urlInput.addEventListener("input", () => {
   const val = urlInput.value.trim();
@@ -811,16 +812,19 @@ urlInput.addEventListener("input", () => {
 });
 
 function showSearchDropdownStatus(message: string, tone: "loading" | "warning" | "error") {
+  renderedSearchItems = [];
   searchDropdown.innerHTML = `<div class="search-status ${tone}"><span class="spinner" aria-hidden="true"></span><span>${escapeHtml(message)}</span></div>`;
   searchDropdown.classList.remove("hidden");
 }
 
 function renderSearchDropdown(items: SearchResultItem[]) {
   if (items.length === 0) {
+    renderedSearchItems = [];
     searchDropdown.classList.add("hidden");
     return;
   }
 
+  renderedSearchItems = items;
   searchDropdown.innerHTML = items
     .map(
       (item, idx) => `
@@ -836,20 +840,21 @@ function renderSearchDropdown(items: SearchResultItem[]) {
     .join("");
 
   searchDropdown.classList.remove("hidden");
-
-  searchDropdown.querySelectorAll(".search-result-item").forEach((el) => {
-    el.addEventListener("click", () => {
-      const idx = Number((el as HTMLElement).dataset.idx);
-      const chosen = items[idx];
-      const chosenUrl = chosen ? safeLinkUrl(chosen.url) : "#";
-      if (chosen && chosenUrl !== "#") {
-        urlInput.value = chosenUrl;
-        searchDropdown.classList.add("hidden");
-        runExplore();
-      }
-    });
-  });
 }
+
+searchDropdown.addEventListener("click", (e) => {
+  const item = (e.target as HTMLElement).closest<HTMLElement>(".search-result-item");
+  if (!item) return;
+
+  const idx = Number(item.dataset.idx);
+  const chosen = renderedSearchItems[idx];
+  const chosenUrl = chosen ? safeLinkUrl(chosen.url) : "#";
+  if (chosen && chosenUrl !== "#") {
+    urlInput.value = chosenUrl;
+    searchDropdown.classList.add("hidden");
+    runExplore();
+  }
+});
 
 document.addEventListener("click", (e) => {
   if (!urlInput.contains(e.target as Node) && !searchDropdown.contains(e.target as Node)) {
@@ -1468,15 +1473,13 @@ function renderTagCloud() {
       </button>`;
     })
     .join("");
-
-  tagCloud.querySelectorAll(".tag-pill").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tag = (btn as HTMLElement).dataset.tag;
-      if (!tag) return;
-      toggleTagFilter(tag);
-    });
-  });
 }
+
+tagCloud.addEventListener("click", (e) => {
+  const pill = (e.target as HTMLElement).closest<HTMLElement>("[data-tag]");
+  const tag = pill?.dataset.tag;
+  if (tag) toggleTagFilter(tag);
+});
 
 function toggleTagFilter(tag: string) {
   if (selectedTags.has(tag)) {
@@ -2216,14 +2219,13 @@ function renderCrateList() {
     `
     )
     .join("");
-
-  crateListEl.querySelectorAll("[data-remove-crate]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const k = (btn as HTMLElement).dataset.removeCrate;
-      if (k) toggleMarkReleaseByKey(k);
-    });
-  });
 }
+
+crateListEl.addEventListener("click", (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-remove-crate]");
+  const key = btn?.dataset.removeCrate;
+  if (key) toggleMarkReleaseByKey(key);
+});
 
 // --- Media Session: lock screen / OS media controls ---
 // Browsers expose the controls, but the app must publish metadata and map the
