@@ -680,10 +680,14 @@ body {
 }
 
 .tag-progress-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--accent);
   font-size: 11px;
+  line-height: 1.2;
   background: var(--accent-soft);
-  padding: 2px 8px;
+  padding: 3px 9px;
   border-radius: 99px;
 }
 
