@@ -336,11 +336,12 @@ describe("server routes", () => {
     expect(data.devTools).toBe(true);
   });
 
-  test("serves mock search results without calling Bandcamp", async () => {
+  test("serves mock search results without calling Bandcamp on a dev server", async () => {
     const res = await handleRequest(
       new Request("http://localhost/api/search?q=dub&mock=1"),
       stubServer,
-      false
+      false,
+      true
     );
     expect(res.status).toBe(200);
 
@@ -379,11 +380,12 @@ describe("server routes", () => {
     expect(res.headers.get("Content-Encoding")).toBeNull();
   });
 
-  test("serves a full mock WAV and honors byte ranges", async () => {
+  test("serves a full mock WAV and honors byte ranges on a dev server", async () => {
     const full = await handleRequest(
       new Request("http://localhost/api/mock-audio?dur=10"),
       stubServer,
-      false
+      false,
+      true
     );
     expect(full.status).toBe(200);
     expect(full.headers.get("Content-Type")).toBe("audio/wav");
@@ -399,7 +401,8 @@ describe("server routes", () => {
         headers: { Range: "bytes=0-99" },
       }),
       stubServer,
-      false
+      false,
+      true
     );
     expect(partial.status).toBe(206);
     expect(partial.headers.get("Content-Range")).toBe(
@@ -414,8 +417,66 @@ describe("server routes", () => {
         headers: { Range: "bytes=99999999-" },
       }),
       stubServer,
-      false
+      false,
+      true
     );
     expect(unsatisfiable.status).toBe(200);
+  });
+});
+
+describe("mock routes on production servers", () => {
+  test("ignores the client mock flag and calls Bandcamp instead", async () => {
+    const explore = await handleRequest(
+      postJson("/api/explore", { ...exploreBody(15), mock: true }),
+      stubServer,
+      false
+    );
+    expect(explore.status).toBe(200);
+    expect((await explore.json()).mockMode).toBe(false);
+    expect(pageCalls(state.calls).length).toBeGreaterThan(0);
+
+    const details = await handleRequest(
+      postJson("/api/details", {
+        items: [{ key: "a2", itemUrl: "https://artist.bandcamp.com/album/two" }],
+        mock: true,
+      }),
+      stubServer,
+      false
+    );
+    expect(details.status).toBe(200);
+    expect((await details.json()).mockMode).toBe(false);
+
+    const search = await handleRequest(
+      new Request("http://localhost/api/search?q=dub&mock=1"),
+      stubServer,
+      false
+    );
+    expect(search.status).toBe(200);
+    expect((await search.json()).mockMode).toBe(false);
+    expect(searchCalls(state.calls)).toHaveLength(1);
+  });
+
+  test("does not synthesize mock audio", async () => {
+    for (const path of ["/api/mock-audio?dur=10", "/api/mock-audio?dur=10&mock=1"]) {
+      const res = await handleRequest(new Request(`http://localhost${path}`), stubServer, false);
+      expect(res.status).toBe(404);
+    }
+  });
+
+  test("still serves mock data and mock audio in server-wide mock mode", async () => {
+    const search = await handleRequest(
+      new Request("http://localhost/api/search?q=dub&mock=1"),
+      stubServer,
+      true
+    );
+    expect((await search.json()).mockMode).toBe(true);
+
+    const audio = await handleRequest(
+      new Request("http://localhost/api/mock-audio?dur=10"),
+      stubServer,
+      true
+    );
+    expect(audio.status).toBe(200);
+    expect(searchCalls(state.calls)).toHaveLength(0);
   });
 });

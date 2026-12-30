@@ -42,6 +42,7 @@ Then open **http://localhost:3000** and paste a Bandcamp track or album URL.
 - **Live mode** fetches real supporters and their collections from Bandcamp.
 - Run `bun run dev:mock` for watch mode with the offline dataset.
 - The **Test / Mock Mode** toggle and **Load Test Data** button only appear when started with `bun run dev` or `bun run mock`; they are hidden in `bun run start` and release builds.
+- Mock data (`mock: true` or `?mock=1`) and `/api/mock-audio` are served only by servers started with `--mock` or `--dev`. Elsewhere the flag is ignored and `/api/mock-audio` returns `404`.
 - Every search updates the URL, so **Back / Forward** restores previous results and searches can be bookmarked or shared.
 - Set `PORT` to override the default port (`3000`).
 

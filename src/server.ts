@@ -400,6 +400,14 @@ function requestErrorResponse(err: unknown): Response | null {
   return null;
 }
 
+/**
+ * A client may opt into mock data per request (?mock=1 or body.mock) only when
+ * the server was started with --mock or --dev. Production ignores the flag.
+ */
+function requestOptsIntoMock(enabled: boolean, url: URL, bodyMock: unknown): boolean {
+  return enabled && (bodyMock === true || url.searchParams.get("mock") === "1");
+}
+
 async function routeRequest(
   req: Request,
   server: RequestServer,
@@ -408,6 +416,9 @@ async function routeRequest(
 ): Promise<Response> {
   const url = new URL(req.url);
   const pathname = url.pathname;
+  // Mock data and synthesized audio are developer tooling. Clients may only
+  // opt in per request on a dev or mock server, never on a production one.
+  const mockRoutesEnabled = mockMode || devMode;
 
   // 1. Server status / config endpoint
   if (pathname === "/api/config" && req.method === "GET") {
@@ -431,7 +442,7 @@ async function routeRequest(
 
     try {
       const body = validateExploreRequest(await readLimitedJsonBody(req, MAX_EXPLORE_BODY_BYTES));
-      const useMock = Boolean(mockMode || body.mock || url.searchParams.get("mock") === "1");
+      const useMock = mockMode || requestOptsIntoMock(mockRoutesEnabled, url, body.mock);
 
       if (useMock) {
         // Small 250ms simulated delay so loading spinner can be seen in UI testing
@@ -458,7 +469,7 @@ async function routeRequest(
 
     try {
       const body = validateDetailsRequest(await readLimitedJsonBody(req, MAX_DETAILS_BODY_BYTES));
-      const useMock = Boolean(mockMode || body.mock || url.searchParams.get("mock") === "1");
+      const useMock = mockMode || requestOptsIntoMock(mockRoutesEnabled, url, body.mock);
 
       if (useMock) {
         await new Promise((r) => setTimeout(r, 180));
@@ -484,7 +495,7 @@ async function routeRequest(
 
     try {
       const q = (url.searchParams.get("q") || "").slice(0, 100);
-      const useMock = Boolean(mockMode || url.searchParams.get("mock") === "1");
+      const useMock = mockMode || requestOptsIntoMock(mockRoutesEnabled, url, undefined);
 
       if (useMock) {
         return jsonResponse({ results: buildMockSearchResults(q), mockMode: true });
@@ -505,7 +516,8 @@ async function routeRequest(
   }
 
   // 5. Offline Mock WAV Audio generator (supports Range requests for instant +30s/-15s seeking)
-  if (pathname === "/api/mock-audio" && req.method === "GET") {
+  // Unavailable on production servers: falls through to the 404 below.
+  if (pathname === "/api/mock-audio" && req.method === "GET" && mockRoutesEnabled) {
     const limit = isRateLimited(req, server, "mock-audio", MOCK_AUDIO_RATE_LIMIT);
     if (limit.limited) {
       return appRateLimitResponse(
