@@ -389,12 +389,14 @@ export function updateRateLimitOptionsForTests(options: { maxClients: number }):
 
 function requestErrorResponse(err: unknown): Response | null {
   if (err instanceof PayloadTooLargeError) {
+    console.warn(`[api] request rejected: ${err.message}`);
     return jsonResponse(
       { error: err.message, code: "PAYLOAD_TOO_LARGE", source: "app" },
       413
     );
   }
   if (err instanceof RequestValidationError) {
+    console.warn(`[api] request rejected: ${err.message}`);
     return jsonResponse({ error: err.message, code: "INVALID_REQUEST", source: "app" }, 400);
   }
   return null;

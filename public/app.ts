@@ -475,6 +475,23 @@ function setTextIfChanged(el: HTMLElement, value: string) {
   if (el.textContent !== value) el.textContent = value;
 }
 
+/** Matches the server's /api/details itemUrl rule; custom Bandcamp domains (shop.example.com) fail it. */
+function isBandcampItemUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    const hostname = url.hostname.toLowerCase();
+    return (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      (hostname === "bandcamp.com" || hostname.endsWith(".bandcamp.com")) &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Only allow http(s) links; everything else (javascript:, data:, ...) becomes "#". */
 function safeLinkUrl(raw: string | null | undefined): string {
   if (!raw) return "#";
@@ -1185,12 +1202,29 @@ async function loadProgressiveDetails(
       if (gen !== detailsLoadGeneration || controller.signal.aborted) return; // Cancelled by a newer search
 
       const slice = pending.slice(i, i + batchSize);
+      // The server rejects the whole batch if any itemUrl is not a
+      // *.bandcamp.com URL (e.g. Bandcamp custom domains from fan data).
+      // Skip those items and mark them loaded with no tags instead.
+      const sendable = slice.filter((r) => isBandcampItemUrl(r.itemUrl));
+      if (sendable.length < slice.length) {
+        const sendableSet = new Set(sendable);
+        for (const rel of slice) {
+          if (!sendableSet.has(rel)) {
+            rel.detailsLoaded = true;
+            loadedCount++;
+          }
+        }
+      }
+      if (sendable.length === 0) {
+        lastBatch = slice;
+        continue;
+      }
       try {
         const data = await apiFetch<DetailsResponse>("/api/details", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            items: slice.map((r) => ({ key: r.key, itemUrl: r.itemUrl })),
+            items: sendable.map((r) => ({ key: r.key, itemUrl: r.itemUrl })),
             mock: mockMode,
           }),
           signal: controller.signal,
