@@ -183,8 +183,8 @@ export class UserError extends Error {
 }
 
 class BandcampInvalidResponseError extends BandcampUpstreamError {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, status?: number) {
+    super(message, status);
     this.name = "BandcampInvalidResponseError";
   }
 }
@@ -344,7 +344,11 @@ async function parseBandcampReleasePageUncached(
     return { ...parsed, resolvedUrl: res.url || parsedUrl.toString() };
   } catch (error) {
     if (error instanceof BandcampParseError) {
-      throw new BandcampInvalidResponseError("Bandcamp returned an invalid release page.");
+      // Keep the parser's detail: it is only server-logged, clients get the generic 502.
+      throw new BandcampInvalidResponseError(
+        `Bandcamp returned an invalid release page: ${error.message}`,
+        res.status
+      );
     }
     throw error;
   }
@@ -897,7 +901,10 @@ async function searchBandcampReleasesUncached(
     return parseBandcampSearchHtml(await res.text()).slice(0, 8);
   } catch (error) {
     if (error instanceof BandcampParseError) {
-      throw new BandcampInvalidResponseError("Bandcamp returned an invalid search page.");
+      throw new BandcampInvalidResponseError(
+        `Bandcamp returned an invalid search page: ${error.message}`,
+        res.status
+      );
     }
     throw error;
   }

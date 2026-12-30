@@ -148,13 +148,16 @@ function readStringAliases(
 function readPositiveIntegerAliases(
   record: JsonRecord,
   keys: string[],
-  context: string
+  context: string,
+  options: { allowNull?: boolean } = {}
 ): number | undefined {
   let result: number | undefined;
 
   for (const key of keys) {
     if (!hasOwn(record, key) || record[key] === undefined) continue;
     const value = record[key];
+    // Bandcamp uses explicit null for "no value" on optional fields.
+    if (value === null && options.allowNull) continue;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
       fail(`${context}.${key} must be a positive safe integer.`);
     }
@@ -507,8 +510,10 @@ function readTracks(tralbum: JsonRecord | undefined, artist: string): TrackItem[
     const id = readPositiveIntegerAliases(raw, ["track_id", "id"], context);
     if (id === undefined) fail(`${context} is missing its track ID.`);
     const title = readStringAliases(raw, ["title"], context, { required: true });
-    const trackNumber = readPositiveIntegerAliases(raw, ["track_num", "track_number"], context);
-    if (trackNumber === undefined) fail(`${context} is missing its track number.`);
+    // Standalone track pages send track_num: null; fall back to position.
+    const trackNumber =
+      readPositiveIntegerAliases(raw, ["track_num", "track_number"], context, { allowNull: true }) ??
+      index + 1;
     const duration = readDuration(raw.duration, `${context}.duration`);
     const trackArtist = readStringAliases(raw, ["artist"], context, { allowNull: true });
 
@@ -542,9 +547,14 @@ function readParentAlbumCandidates(tralbum: JsonRecord | undefined): unknown[] {
   if (isRecord(tralbum.current)) records.push(tralbum.current);
 
   for (const record of records) {
-    const albumId = readPositiveIntegerAliases(record, ["album_id"], "data-tralbum parent album");
+    const albumId = readPositiveIntegerAliases(record, ["album_id"], "data-tralbum parent album", {
+      allowNull: true,
+    });
     void albumId;
-    readStringAliases(record, ["album_title"], "data-tralbum parent album", { allowEmpty: true });
+    readStringAliases(record, ["album_title"], "data-tralbum parent album", {
+      allowEmpty: true,
+      allowNull: true,
+    });
 
     for (const key of ["album_url", "albumUrl"]) {
       if (!hasOwn(record, key) || record[key] === undefined || record[key] === null || record[key] === "") continue;
@@ -557,8 +567,8 @@ function readParentAlbumCandidates(tralbum: JsonRecord | undefined): unknown[] {
         candidates.push(record.album);
       } else {
         const album = assertRecord(record.album, "data-tralbum.album");
-        const url = readStringAliases(album, ["url", "@id"], "data-tralbum.album", { required: true });
-        candidates.push(url);
+        const url = readStringAliases(album, ["url", "@id"], "data-tralbum.album");
+        if (url !== undefined) candidates.push(url);
       }
     }
   }
@@ -584,7 +594,10 @@ function readJsonLdParentAlbumCandidates(value: unknown): unknown[] {
         candidates.push(node.inAlbum);
       } else {
         const album = assertRecord(node.inAlbum, "JSON-LD inAlbum");
-        candidates.push(readStringAliases(album, ["url", "@id"], "JSON-LD inAlbum", { required: true }));
+        // Optional parent hint: BC emits inAlbum objects without url/@id
+        // (e.g. describing the single itself); skip those instead of failing.
+        const url = readStringAliases(album, ["url", "@id"], "JSON-LD inAlbum");
+        if (url !== undefined) candidates.push(url);
       }
     }
 
