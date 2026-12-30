@@ -14,6 +14,7 @@ import {
   BandcampUpstreamError,
   exploreBandcamp,
   fetchBatchReleaseDetails,
+  getBandcampOutboundConfig,
   pruneBandcampCaches,
   searchBandcampReleases,
   UserError,
@@ -320,6 +321,9 @@ function appRateLimitResponse(message: string, retryAfter: number): Response {
 function bandcampErrorResponse(err: unknown, fallback: string): Response {
   if (err instanceof BandcampRateLimitError) {
     const retryAfterSeconds = Math.max(1, Math.ceil(err.retryAfterMs / 1000));
+    console.warn(
+      `[bandcamp] rate limited retryAfterMs=${err.retryAfterMs} retryAfterSeconds=${retryAfterSeconds}`
+    );
     return jsonResponse(
       {
         error: "Bandcamp is limiting requests. Please wait a moment and try again.",
@@ -333,6 +337,9 @@ function bandcampErrorResponse(err: unknown, fallback: string): Response {
   }
 
   if (err instanceof BandcampUpstreamError) {
+    console.warn(
+      `[bandcamp] upstream unavailable status=${err.status ?? "n/a"} error=${err.message}`
+    );
     return jsonResponse(
       {
         error: "Bandcamp is temporarily unavailable. Please try again shortly.",
@@ -628,6 +635,10 @@ export function startServer(port = PORT) {
     `🎧 BC Like2Like server listening on http://localhost:${server.port} ${
       envMockFlag ? "[MOCK MODE ENABLED - ZERO BANDCAMP CALLS]" : "[LIVE MODE]"
     }`
+  );
+  console.log(
+    `[bandcamp] outbound config ${JSON.stringify(getBandcampOutboundConfig())} ` +
+      `identityCookiePresent=${Boolean(process.env.BANDCAMP_IDENTITY?.trim())}`
   );
 
   // Warm the production bundle in the background so the first visitor does not

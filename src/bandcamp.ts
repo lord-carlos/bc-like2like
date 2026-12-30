@@ -83,6 +83,10 @@ const BANDCAMP_RESPONSE_MAX_BYTES = readPositiveIntEnv(
   8 * 1024 * 1024
 );
 
+export function getBandcampOutboundConfig() {
+  return outboundLimiter.configSnapshot();
+}
+
 export function resetOutboundLimiterForTests(
   overrides: Partial<{
     requestsPerSecond: number;
@@ -332,7 +336,7 @@ async function parseBandcampReleasePageUncached(
   const res = await fetchBandcamp(parsedUrl, { signal });
 
   if (!res.ok) {
-    throw new BandcampUpstreamError(`Failed to fetch Bandcamp page (HTTP ${res.status}).`);
+    throw new BandcampUpstreamError(`Failed to fetch Bandcamp page (HTTP ${res.status}).`, res.status);
   }
 
   try {
@@ -408,7 +412,9 @@ async function fetchReleaseCollectorsUncached(
     signal,
   });
 
-  if (!res.ok) throw new BandcampUpstreamError("Failed to fetch Bandcamp collectors.");
+  if (!res.ok) {
+    throw new BandcampUpstreamError("Failed to fetch Bandcamp collectors.", res.status);
+  }
   const data: any = await res.json();
   if (!Array.isArray(data?.results)) {
     throw new BandcampUpstreamError("Bandcamp returned an invalid collectors response.");
@@ -508,7 +514,9 @@ async function fetchFanCollectionUncached(
     signal,
   });
 
-  if (!res.ok) throw new BandcampUpstreamError("Failed to fetch a Bandcamp fan collection.");
+  if (!res.ok) {
+    throw new BandcampUpstreamError("Failed to fetch a Bandcamp fan collection.", res.status);
+  }
   const data: any = await res.json();
   if (!data || !Array.isArray(data.items)) {
     throw new BandcampUpstreamError("Bandcamp returned an invalid fan collection response.");
@@ -883,7 +891,7 @@ async function searchBandcampReleasesUncached(
 ): Promise<SearchResultItem[]> {
   const searchUrl = new URL(`https://bandcamp.com/search?q=${encodeURIComponent(q)}`);
   const res = await fetchBandcamp(searchUrl, { signal });
-  if (!res.ok) throw new BandcampUpstreamError("Failed to search Bandcamp.");
+  if (!res.ok) throw new BandcampUpstreamError("Failed to search Bandcamp.", res.status);
 
   try {
     return parseBandcampSearchHtml(await res.text()).slice(0, 8);

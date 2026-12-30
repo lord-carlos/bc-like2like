@@ -48,7 +48,11 @@ export class BandcampRateLimitError extends Error {
 }
 
 export class BandcampUpstreamError extends Error {
-  constructor(message = "Bandcamp is temporarily unavailable.") {
+  constructor(
+    message = "Bandcamp is temporarily unavailable.",
+    /** Upstream HTTP status, when the failure came from a Bandcamp response. */
+    readonly status?: number
+  ) {
     super(message);
     this.name = "BandcampUpstreamError";
   }
@@ -226,6 +230,31 @@ export class OutboundLimiter<T = unknown> {
     };
   }
 
+  configSnapshot(): Pick<
+    OutboundLimiterOptions,
+    | "requestsPerSecond"
+    | "maxConcurrent"
+    | "maxRetries"
+    | "retryBaseMs"
+    | "retryMaxMs"
+    | "rateLimitCooldownMs"
+    | "maxQueueSize"
+    | "requestTimeoutMs"
+    | "retryDeadlineMs"
+  > {
+    return {
+      requestsPerSecond: this.options.requestsPerSecond,
+      maxConcurrent: this.options.maxConcurrent,
+      maxRetries: this.options.maxRetries,
+      retryBaseMs: this.options.retryBaseMs,
+      retryMaxMs: this.options.retryMaxMs,
+      rateLimitCooldownMs: this.options.rateLimitCooldownMs,
+      maxQueueSize: this.options.maxQueueSize,
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      retryDeadlineMs: this.options.retryDeadlineMs,
+    };
+  }
+
   sleep(ms: number, signal?: AbortSignal): Promise<void> {
     throwIfAborted(signal);
     return new Promise<void>((resolve, reject) => {
@@ -384,6 +413,7 @@ export async function fetchWithRetry(
     let lastNetworkError: unknown;
     for (let attempt = 0; ; attempt++) {
       checkDeadline();
+      const attemptStartedAt = Date.now();
       try {
         const response = await limiter.run(
           async (attemptSignal) => {
@@ -403,8 +433,14 @@ export async function fetchWithRetry(
         checkDeadline();
 
         if (response.status === 429) {
-          const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+          const retryAfterHeader = response.headers.get("retry-after");
+          const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
           const waitMs = limiter.noteRateLimit(retryAfterMs ?? undefined);
+          console.warn(
+            `[bandcamp] upstream 429 ${upstreamLogTarget(input)} attempt=${attempt + 1} ` +
+              `retryAfterHeader=${retryAfterHeader ?? "none"} waitMs=${waitMs} ` +
+              `durationMs=${Date.now() - attemptStartedAt}`
+          );
           if (attempt < policy.maxRetries) {
             await waitBeforeRetry(waitMs);
             continue;
@@ -413,22 +449,34 @@ export async function fetchWithRetry(
         }
 
         if (isTransientStatus(response.status)) {
-          if (attempt < policy.maxRetries) {
+          const willRetry = attempt < policy.maxRetries;
+          console.warn(
+            `[bandcamp] upstream ${response.status} ${upstreamLogTarget(input)} attempt=${attempt + 1} ` +
+              `willRetry=${willRetry} durationMs=${Date.now() - attemptStartedAt}`
+          );
+          if (willRetry) {
             await waitBeforeRetry(retryDelayMs(attempt, policy));
             continue;
           }
-          throw new BandcampUpstreamError();
+          throw new BandcampUpstreamError("Bandcamp is temporarily unavailable.", response.status);
         }
 
         return response;
       } catch (error) {
+        const isRetryableFailure =
+          !(error instanceof BandcampRateLimitError) &&
+          !(error instanceof BandcampUpstreamError && !(error instanceof OutboundTimeoutError)) &&
+          !(error instanceof BandcampResponseTooLargeError) &&
+          !isAbortError(error);
+        if (isRetryableFailure) {
+          console.warn(
+            `[bandcamp] upstream error ${upstreamLogTarget(input)} attempt=${attempt + 1} ` +
+              `error=${error instanceof Error ? `${error.name}: ${error.message}` : String(error)} ` +
+              `durationMs=${Date.now() - attemptStartedAt}`
+          );
+        }
         checkDeadline();
-        if (
-          error instanceof BandcampRateLimitError ||
-          (error instanceof BandcampUpstreamError && !(error instanceof OutboundTimeoutError)) ||
-          error instanceof BandcampResponseTooLargeError ||
-          isAbortError(error)
-        ) {
+        if (!isRetryableFailure) {
           throw error;
         }
         lastNetworkError = error;
@@ -458,6 +506,16 @@ export async function fetchWithRetry(
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+/** Log-safe target: host + path only, never query strings or credentials. */
+function upstreamLogTarget(input: string | URL): string {
+  try {
+    const url = new URL(input.toString());
+    return `host=${url.host} path=${url.pathname}`;
+  } catch {
+    return "host=unknown path=unknown";
+  }
 }
 
 async function bufferResponse(
