@@ -2,7 +2,9 @@ FROM oven/bun:1-alpine
 
 WORKDIR /app
 
-COPY package.json tsconfig.json ./
+# bun.lock pins every dependency (including its integrity hash) so image
+# builds cannot pick up a newly published version of a ranged dependency.
+COPY package.json bun.lock tsconfig.json ./
 RUN bun install --production
 
 COPY src ./src
